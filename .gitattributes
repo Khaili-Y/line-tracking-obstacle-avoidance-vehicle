@@ -1,0 +1,19 @@
+# 默认：文本文件统一 LF，检出为 LF（跨平台不乱改换行）
+* text=auto eol=lf
+
+# 二进制文件：不做换行转换、不做文本 diff
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.pdf  binary
+*.zip  binary
+*.bin  binary
+*.elf  binary
+*.a    binary
+*.o    binary
+
+# Windows 脚本保留 CRLF
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
