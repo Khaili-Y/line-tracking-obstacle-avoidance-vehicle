@@ -1,0 +1,56 @@
+#pragma once
+#include <Arduino.h>
+#include <stdint.h>
+#include "config.h"
+#include "algo/line_pos.h"
+#include "algo/tracker.h"
+#include "app/avoider.h"
+
+/* 顶层状态机
+ *
+ *   ARM  ──2s──▶ TRACK ──障碍──▶ AVOID ──完成──▶ TRACK
+ *                   │
+ *                   ├──丢线──▶ LOST ──找回──▶ TRACK
+ *                   └──全黑──▶ FINISH（停车）
+ */
+class Fsm {
+public:
+    enum State : uint8_t { ST_ARM = 0, ST_TRACK, ST_AVOID, ST_LOST, ST_FINISH };
+
+    using Cmd = Tracker::Cmd;   /* 与 Tracker 共用，避免两套结构体互相转换 */
+
+    void  begin();
+    void  reset();
+    Cmd   update(const LineInfo& line, float dL, float dR, float dt);
+
+    State state() const { return st_; }
+    const char* stateName() const;
+
+    Tracker& tracker() { return trk_; }
+    Avoider& avoider() { return avo_; }
+
+    bool  finished()   const { return st_ == ST_FINISH; }
+    float runMs()      const { return run_ms_; }
+
+private:
+    Cmd searchSteer(float dir, float v);
+
+    State   st_      = ST_ARM;
+    Tracker trk_;
+    Avoider avo_;
+
+    uint32_t boot_ms_ = 0;
+    float run_ms_     = 0.0f;   /* 从 ARM 结束读秒，仅用于终点屏蔽与成绩打印 */
+
+    float lost_ms_       = 0.0f;
+    float lost_search_ms_= 0.0f;
+    float avoid_cd_ms_   = 0.0f;
+    float last_pos_      = 0.0f;
+
+    uint8_t black_cnt_ = 0;
+    uint8_t obst_cnt_  = 0;     /* 红外连续命中计数，滤掉赛段标识/计时门的闪断误触发 */
+
+    /* 障碍触发的迟滞：进了触发区就锁住，等距离回到 IR_CLEAR_MM 以外才允许再次触发
+     * 否则避障途中贴着障碍物走，会被反复触发 */
+    bool obstacle_armed_ = true;
+};

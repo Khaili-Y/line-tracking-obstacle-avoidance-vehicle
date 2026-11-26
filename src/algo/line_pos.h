@@ -1,0 +1,15 @@
+#pragma once
+#include <stdint.h>
+
+#define GRAY_N 8
+
+/* 灰度阵列的一次判决结果 */
+struct LineInfo {
+    float   pos_mm;     /* 黑线相对车中心的横向位置，>0 = 线在右侧 */
+    bool    lost;       /* 全白 → 线不在视场内 */
+    bool    all_black;  /* 全黑 → 起终点横线 / 大面积黑 */
+    uint8_t active;     /* 参与重心计算的探头数 */
+};
+
+/* norm : 8 路黑度，0 = 白，1 = 黑；pitch_mm：探头间距 */
+LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed);
