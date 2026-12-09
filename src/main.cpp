@@ -7,12 +7,14 @@
 #include "bsp/gray8.h"
 #include "bsp/range_sensor.h"
 #include "bsp/motor.h"
+#include "bsp/battery.h"
 #include "algo/line_pos.h"
 #include "app/fsm.h"
 
 static Gray8       g_gray;
 static RangeSensor g_range;
 static Motor       g_motor;
+static Battery     g_batt;
 static Fsm         g_fsm;
 
 static uint32_t g_last_us = 0;
@@ -20,10 +22,12 @@ static uint32_t g_cyc     = 0;
 static bool     g_paused  = true;
 
 /* 可在线调的可调参数 */
-static float g_kp    = KP_DEFAULT;
-static float g_kd    = KD_DEFAULT;
-static float g_v     = V_BASE_DEFAULT;
-static float g_shift = AVOID_SHIFT_MM;
+static float g_kp     = KP_DEFAULT;
+static float g_kd     = KD_DEFAULT;
+static float g_v      = V_BASE_DEFAULT;
+static float g_shift  = AVOID_SHIFT_MM;
+static float g_trim_l = MOTOR_TRIM_L;
+static float g_trim_r = MOTOR_TRIM_R;
 
 /* ---------------- 串口命令 ---------------- */
 static char    g_buf[48];
@@ -34,6 +38,7 @@ static void applyParams() {
     g_fsm.tracker().setGains(g_kp, g_kd);
     g_fsm.tracker().setBaseSpeed(g_v);
     g_fsm.avoider().setShiftMm(g_shift);
+    g_motor.setTrim(g_trim_l, g_trim_r);
 }
 
 static void stopRun() {
@@ -57,29 +62,88 @@ static void startRun() {
     Serial.println("# start: 2 s delay");
 }
 
+/* ---------------- 调试命令（DEBUG_CMDS=1 才有） ---------------- */
+#if DEBUG_CMDS
+static bool     g_manual  = false;   /* true 时绕过状态机，直接按手动值输出 */
+static bool     g_manual4 = false;   /* true 时按 A/B/C/D 四路独立输出 */
+static int16_t  g_man_l   = 0;
+static int16_t  g_man_r   = 0;
+static int16_t  g_man4[4] = {0, 0, 0, 0};
+static uint32_t g_man_ms  = 0;
+static bool     g_tele    = true;    /* 10Hz 遥测开关 */
+
+#define MANUAL_TIMEOUT_MS 3000
+
+/* 返回 true 表示这一拍已经由手动模式输出，主循环不要再碰电机。
+ * 必须有超时：`m` 之后如果串口断了或人手离开了，车不能一路跑下去。 */
+static bool manualDrive() {
+    if (!g_manual) return false;
+
+    if (millis() - g_man_ms > MANUAL_TIMEOUT_MS) {
+        g_manual  = false;
+        g_manual4 = false;
+        g_motor.brake();
+        Serial.println("# manual timeout, brake");
+        return true;              // 这一拍已经刹了，别再让状态机接手覆盖
+    }
+
+    if (g_manual4) g_motor.sendRaw4(g_man4[0], g_man4[1], g_man4[2], g_man4[3]);
+    else           g_motor.set(g_man_l, g_man_r);
+    return true;
+}
+
+static void manualArm(bool four) {
+    g_manual  = true;
+    g_manual4 = four;
+    g_man_ms  = millis();
+}
+
+static void dbgHelp() {
+    Serial.println("# ---- debug cmds ----");
+    Serial.println("# raw        8 路原始电平 + 归一化");
+    Serial.println("# ir         左右红外(200=命中, 9999=无目标)");
+    Serial.println("# batt       VBAT 引脚 mV / 电压 / comp 系数");
+    Serial.println("# m L R      手动左右千分比, 3s 自动刹车");
+    Serial.println("# mp A B C D 四路独立千分比, 用来对轮子/测极性, 3s 自动刹车");
+    Serial.println("# moff       退出手动并刹车");
+    Serial.println("# led        翻转板载 LED");
+    Serial.println("# tele 0/1   关/开 10Hz 遥测");
+    Serial.println("# save       把灰度标定写进 NVS");
+}
+#endif
+
 static void execCmd(const char* s) {
     if (!strcmp(s, "calw")) {
         stopRun();
         g_gray.captureWhite();
-        Serial.println("# white captured; place all 8 sensors over black and send calb");
+        Serial.println("# white captured; put all 8 sensors on black and send calb");
     } else if (!strcmp(s, "calb")) {
         stopRun();
         g_gray.captureBlack();
         Serial.printf("# black captured, valid=%d\n", g_gray.calibrated() ? 1 : 0);
+        if (g_gray.calibrated()) Serial.println("# send save to keep it after power off");
     } else if (!strcmp(s, "stop")) {
+#if DEBUG_CMDS
+        g_manual  = false;
+        g_manual4 = false;
+#endif
         stopRun();
         Serial.println("# stopped");
     } else if (!strcmp(s, "start")) {
         startRun();
     } else if (!strcmp(s, "get")) {
-        Serial.printf("# kp=%.3f kd=%.3f v=%.3f shift=%.1f cal=%d pwm_cap=%.3f\n",
-                      g_kp, g_kd, g_v, g_shift, g_gray.calibrated() ? 1 : 0,
-                      MOTOR_MAX_PWM / 1000.0f);
+        Serial.printf("# kp=%.3f kd=%.3f v=%.3f shift=%.1f cal=%d nvs=%d\n",
+                      g_kp, g_kd, g_v, g_shift,
+                      g_gray.calibrated() ? 1 : 0, g_gray.loadedFromNvs() ? 1 : 0);
+        Serial.printf("# triml=%.3f trimr=%.3f pwm_cap=%d batt=%.2fV comp=%.3f\n",
+                      g_trim_l, g_trim_r, MOTOR_MAX_PWM,
+                      g_batt.volts(), g_batt.compScale());
     } else if (!strncmp(s, "set ", 4)) {
         char name[12], extra;
         float val;
         if (sscanf(s + 4, "%11s %f %c", name, &val, &extra) != 2 || !isfinite(val)) {
-            Serial.println("# usage: set kp 2.5 | set kd 0.025 | set v 0.50 | set shift 108.5");
+            Serial.println("# usage: set kp 2.5 | kd 0.025 | v 0.50 | shift 108.5");
+            Serial.println("#        set triml 1.03 | trimr 0.97");
             return;
         }
         if (!strcmp(name, "v")) {
@@ -91,12 +155,87 @@ static void execCmd(const char* s) {
             g_kd = val = clampf(val, 0.0f, 1.0f);
         } else if (!strcmp(name, "shift")) {
             g_shift = val = clampf(val, 0.0f, 180.0f);
+        } else if (!strcmp(name, "triml")) {
+            g_trim_l = val = clampf(val, 0.70f, 1.30f);
+        } else if (!strcmp(name, "trimr")) {
+            g_trim_r = val = clampf(val, 0.70f, 1.30f);
         } else {
             Serial.println("# unknown key");
             return;
         }
         applyParams();
         Serial.printf("# %s=%.3f\n", name, val);
+
+#if DEBUG_CMDS
+    } else if (!strcmp(s, "help")) {
+        dbgHelp();
+    } else if (!strcmp(s, "raw")) {
+        /* 判断依据：手挡某个探头，对应那一位应该翻。
+         * 挡最左边却是 r7 在变 → GRAY_ADDR_SWAPPED / GRAY_REVERSED 配错。 */
+        const uint16_t* r = g_gray.raw();
+        const float*    n = g_gray.norm();
+        Serial.print("# raw  ");
+        for (uint8_t i = 0; i < GRAY_N; i++) Serial.printf("%u ", r[i]);
+        Serial.print(" norm ");
+        for (uint8_t i = 0; i < GRAY_N; i++) Serial.printf("%.0f ", n[i]);
+        Serial.printf(" white=0x%02X black=0x%02X\n",
+                      g_gray.whiteMask(), g_gray.blackMask());
+    } else if (!strcmp(s, "ir")) {
+        Serial.printf("# ir L=%.0f R=%.0f  (hit=%d, none=%d)\n",
+                      g_range.readMm(0), g_range.readMm(1),
+                      (int)IR_DETECT_MM, (int)IR_NO_TARGET);
+    } else if (!strcmp(s, "batt")) {
+#if BATT_SENSE_ENABLE
+        g_batt.poll(millis());
+        Serial.printf("# batt pin=%umV  volts=%.2fV  comp=%.3f  valid=%d low=%d\n",
+                      (unsigned)g_batt.adcMv(), g_batt.volts(),
+                      g_batt.compScale(), g_batt.valid() ? 1 : 0,
+                      g_batt.low() ? 1 : 0);
+        Serial.printf("#  T25: BATT_DIV_RATIO = Vbatt / %.3fV = ? (current %.1f)\n",
+                      (float)g_batt.adcMv() * 0.001f, BATT_DIV_RATIO);
+#else
+        Serial.println("# batt sense disabled (BATT_SENSE_ENABLE=0)");
+        Serial.println("#  没接分压点时 compScale() 恒为 1.0，补偿不生效");
+#endif
+    } else if (!strncmp(s, "m ", 2)) {
+        int l = 0, r = 0;
+        if (sscanf(s + 2, "%d %d", &l, &r) == 2) {
+            g_man_l = clamp_i16(l, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+            g_man_r = clamp_i16(r, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+            manualArm(false);
+            Serial.printf("# manual L=%d R=%d (auto brake in 3s)\n", g_man_l, g_man_r);
+        } else {
+            Serial.println("# usage: m 150 150");
+        }
+    } else if (!strncmp(s, "mp ", 3)) {
+        int a = 0, b = 0, c = 0, d = 0;
+        if (sscanf(s + 3, "%d %d %d %d", &a, &b, &c, &d) == 4) {
+            g_man4[0] = clamp_i16(a, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+            g_man4[1] = clamp_i16(b, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+            g_man4[2] = clamp_i16(c, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+            g_man4[3] = clamp_i16(d, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+            manualArm(true);
+            Serial.printf("# manual4 A=%d B=%d C=%d D=%d (auto brake in 3s)\n",
+                          g_man4[0], g_man4[1], g_man4[2], g_man4[3]);
+        } else {
+            Serial.println("# usage: mp 20 0 0 0");
+        }
+    } else if (!strcmp(s, "moff")) {
+        g_manual  = false;
+        g_manual4 = false;
+        g_motor.brake();
+        Serial.println("# manual off, brake");
+    } else if (!strcmp(s, "led")) {
+        digitalWrite(PIN_LED, !digitalRead(PIN_LED));
+        Serial.println("# led toggled");
+    } else if (!strncmp(s, "tele", 4)) {
+        int v = 1;
+        if (sscanf(s + 4, "%d", &v) == 1) g_tele = (v != 0);
+        Serial.printf("# telemetry %s\n", g_tele ? "on" : "off");
+    } else if (!strcmp(s, "save")) {
+        if (g_gray.saveCal()) Serial.println("# calibration saved to NVS");
+        else                  Serial.println("# nothing to save: calibrate first");
+#endif
     } else {
         Serial.println("# cmd?");
     }
@@ -150,7 +289,7 @@ static void telemetry(const LineInfo& li, float dL, float dR) {
                   dL, dR, g_motor.lastLeft(), g_motor.lastRight());
     const uint16_t* raw = g_gray.raw();
     for (uint8_t i = 0; i < GRAY_N; i++) Serial.printf(",%u", raw[i]);
-    Serial.println();
+    Serial.printf(",%.2f\n", g_batt.volts());   // 末列：电池电压，未接时为 0.00
 }
 
 /* ---------------- 初始化 ---------------- */
@@ -168,13 +307,26 @@ void setup() {
     digitalWrite(PIN_LED, LOW);
     pinMode(PIN_BTN, INPUT_PULLUP);
 
-    g_gray.begin();
+    g_gray.begin();          // 内部会尝试从 NVS 恢复上次的标定
     g_range.begin();
+    g_batt.begin();
     g_fsm.begin();
     applyParams();
 
     Serial.println("# silk-car stopped. calw / calb / start / stop / get");
-    Serial.println("# ms,state,pos,lost,black,active,dl,dr,pwl,pwr,r0..r7");
+    if (g_gray.calibrated()) {
+        Serial.printf("# calibration loaded from NVS, white=0x%02X black=0x%02X\n",
+                      g_gray.whiteMask(), g_gray.blackMask());
+    } else {
+        Serial.println("# no calibration yet: calw then calb");
+    }
+    if (MOTOR_TRIM_L != 1.0f || MOTOR_TRIM_R != 1.0f) {
+        Serial.printf("# trim active L=%.3f R=%.3f\n", MOTOR_TRIM_L, MOTOR_TRIM_R);
+    }
+    Serial.println("# ms,state,pos,lost,black,active,dl,dr,pwl,pwr,r0..r7,vbat");
+#if DEBUG_CMDS
+    dbgHelp();
+#endif
 
     g_last_us = micros();
 }
@@ -183,6 +335,7 @@ void setup() {
 void loop() {
     handleSerial();
     handleButton();
+    g_batt.poll(millis());
 
     /* 等待期闪灯，提示还没开始跑 */
     if (g_paused) {
@@ -210,13 +363,36 @@ void loop() {
     float dR = g_range.readMm(1);
 
     /* --- 决策 --- */
-    if (g_paused || g_fsm.finished()) {
+#if DEBUG_CMDS
+    const bool hand = manualDrive();
+#else
+    const bool hand = false;
+#endif
+
+    if (hand) {
+        /* 手动模式已在 manualDrive() 里发出，这一拍不覆盖 */
+    } else if (g_paused || g_fsm.finished()) {
         g_motor.brake();
     } else {
         const Fsm::Cmd cmd = g_fsm.update(line, dL, dR, dt);
-        g_motor.set(cmd.left, cmd.right);
+        int16_t l = cmd.left;
+        int16_t r = cmd.right;
+
+        /* 电压补偿：电池掉压就等比放大占空比，把电机端电压拉回 BATT_REF_V
+         * 的工况，让 V_AVOID 对应的真实车速不随电量漂移。
+         * 分压点没接时 compScale() 恒为 1.0，这段等于空转。 */
+        const float k = g_batt.compScale();
+        if (k != 1.0f) {
+            l = (int16_t)lroundf((float)l * k);
+            r = (int16_t)lroundf((float)r * k);
+        }
+        g_motor.set(l, r);
     }
 
     /* --- 遥测 --- */
+#if DEBUG_CMDS
+    if (g_tele && g_cyc % 20 == 0) telemetry(line, dL, dR);
+#else
     if (g_cyc % 20 == 0) telemetry(line, dL, dR);
+#endif
 }

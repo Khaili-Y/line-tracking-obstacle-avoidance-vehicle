@@ -1,5 +1,29 @@
 #include "bsp/motor.h"
 #include "algo/pid.h"
+#include <math.h>
+
+/* 总占空比软限流（T26）。四台 N20 堵转合计约 2.7A，单块驱动板能否承载还没实测，
+ * 所以给 |L|+|R| 设一道天花板，超了就等比削两侧，两侧比例保持不变。
+ * 正常循迹是 12% 档（约 120+120），离天花板还有一半，碰不到。
+ *
+ * 注意不能写 abs()：Arduino 里那是宏，对带副作用的表达式会求值两次。 */
+static void applySumLimit(int16_t& l, int16_t& r) {
+    const int il  = (l < 0) ? -(int)l : (int)l;
+    const int ir  = (r < 0) ? -(int)r : (int)r;
+    const int sum = il + ir;
+    if (sum > MOTOR_SUM_MAX && sum > 0) {
+        l = (int16_t)((int)l * MOTOR_SUM_MAX / sum);
+        r = (int16_t)((int)r * MOTOR_SUM_MAX / sum);
+    }
+}
+
+/* 差速修正（T28）。必须是乘法，且必须放在 slew 的限幅之前：
+ * 它修的是机械偏差（电机座不平行导致的直行跑偏），乘完再被 MOTOR_MAX_PWM
+ * 收顶才是该侧的真实上限。若先限幅再乘，修正量会被顶出界削掉，白做。 */
+static int16_t trimSide(int16_t v, float k) {
+    const float f = (float)v * k;
+    return (int16_t)lroundf(f);
+}
 
 static int16_t slew(int16_t current, int16_t target) {
     target = clamp_i16(target, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
@@ -7,22 +31,30 @@ static int16_t slew(int16_t current, int16_t target) {
 }
 
 void Motor::begin() {
+    // 只发不收：驱动板 TX 是 5V TTL，接进 ESP32 会倒灌。
     Serial2.begin(MOTOR_UART_BAUD, SERIAL_8N1, PIN_MOTOR_RX, PIN_MOTOR_TX);
     cur_l_ = cur_r_ = 0;
     sendFrame(true);
 }
 
+void Motor::setTrim(float left, float right) {
+    trim_l_ = clampf(left,  0.70f, 1.30f);
+    trim_r_ = clampf(right, 0.70f, 1.30f);
+}
+
 void Motor::sendFrame(bool force) {
-    uint32_t now = millis();
+    const uint32_t now = millis();
     if (!force && now - last_frame_ms_ < MOTOR_FRAME_MS) return;
 
-    const float left = cur_l_ / 1000.0f;
+    // 留给驱动板的是 ±1.0 的比例，和 MOTOR_MAX_PWM 的千分比是线性对应关系。
+    const float left  = cur_l_ / 1000.0f;
     const float right = cur_r_ / 1000.0f;
     Serial2.printf("$Car_Pwm:%.3f,%.3f,%.3f,%.3f!",
                    left * MOTOR_DIR_A, right * MOTOR_DIR_B,
                    left * MOTOR_DIR_C, right * MOTOR_DIR_D);
     last_frame_ms_ = now;
     last_frame_moving_ = cur_l_ != 0 || cur_r_ != 0;
+    ++frames_;
 }
 
 void Motor::set(int16_t left, int16_t right) {
@@ -30,9 +62,31 @@ void Motor::set(int16_t left, int16_t right) {
         brake();
         return;
     }
+
+    applySumLimit(left, right);
+    left  = trimSide(left,  trim_l_);
+    right = trimSide(right, trim_r_);
+
     cur_l_ = slew(cur_l_, left);
     cur_r_ = slew(cur_r_, right);
     sendFrame(false);
+}
+
+void Motor::sendRaw4(int16_t a, int16_t b, int16_t c, int16_t d) {
+    /* 和小车正常发帧共用同一个节流窗口。手动调试是 5ms 一拍地调进来，
+     * 不节流会把 115200 的串口灌满（一帧约 40 字节，40 字节要 3.5ms）。 */
+    const uint32_t now = millis();
+    if (now - last_frame_ms_ < MOTOR_FRAME_MS) return;
+
+    a = clamp_i16(a, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+    b = clamp_i16(b, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+    c = clamp_i16(c, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+    d = clamp_i16(d, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+    Serial2.printf("$Car_Pwm:%.3f,%.3f,%.3f,%.3f!",
+                   a / 1000.0f, b / 1000.0f, c / 1000.0f, d / 1000.0f);
+    last_frame_ms_ = now;
+    last_frame_moving_ = a != 0 || b != 0 || c != 0 || d != 0;
+    ++frames_;
 }
 
 void Motor::brake() {

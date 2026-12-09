@@ -15,6 +15,15 @@ public:
     void captureBlack();
     bool calibrated() const { return cal_valid_; }
 
+    /* 标定结果存 NVS：saveCal 之后每次上电 begin() 自动加载，
+     * 不必每回都重标一遍。返回 true 表示这一次确实读到/写入了有效标定。 */
+    bool saveCal();
+    bool loadCal();
+    bool loadedFromNvs() const { return loaded_nvs_; }
+
+    uint8_t whiteMask() const { return white_; }
+    uint8_t blackMask() const { return black_; }
+
 private:
     static uint8_t readChannel(uint8_t channel);
     static uint8_t captureLevels(bool& stable);
@@ -25,4 +34,5 @@ private:
     uint8_t black_ = 0;
     bool white_valid_ = false;
     bool cal_valid_ = false;
+    bool loaded_nvs_ = false;
 };
