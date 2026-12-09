@@ -1,318 +1,96 @@
 #pragma once
-#include <stdint.h>
 
-/* =====================================================================
- * config.h —— 唯一需要现场修改的文件
- *
- *   ★ 所有"需要你补数据"的地方都打了 `★Txx` 标记，编号与项目根目录
- *     《待补充清单.md》一一对应。用 VS Code 搜 `★T` 可依次跳到每一处。
- *
- *   优先级：
- *     T01–T07  引脚     不填 → 编译能过、上电全乱（阻塞级）
- *     T08–T12  机械尺寸 不填 → 能跑但避障大概率失败
- *     T13–T17  电气     不填 → 电机可能不动或烧
- *     T18–T19  标定     不填 → 黑白判反，车见白就跑
- *     T20–T23  调参     不填 → 能跑，但慢/画龙
- *
- *   除引脚外，其余参数都可在上电后用串口在线改（set / calw / calb），
- *   不必重新编译。改好的值请回填到本文件，否则下次烧录就丢了。
- * ===================================================================== */
+// 双超声波接口版扩展板。AD0/AD2 交叉由 6 芯排线的实际线序决定。
+#define PIN_GRAY_ADDR_BOARD_AD0 25
+#define PIN_GRAY_ADDR_BOARD_AD1 26
+#define PIN_GRAY_ADDR_BOARD_AD2 27
+#define PIN_GRAY_OUT 34
+#define GRAY_ADDR_SWAPPED 1
+#define GRAY_REVERSED 0
+#define GRAY_SETTLE_US 50
+#define GRAY_PITCH_MM 10.0f
 
+// MH-B 数字红外接超声波口的 ECHO 脚，TRIG 留空。
+#define PIN_IR_L 33
+#define PIN_IR_R 18
+#define PIN_LED 2
+#define PIN_BTN 0
+#define IR_KIND_ANALOG 0
+#define IR_KIND_DIGITAL 1
+#define IR_KIND IR_KIND_DIGITAL
+#define IR_DIGITAL_ACTIVE_LOW 1
+#define IR_TRIGGER_MM 260.0f
+#define IR_CLEAR_MM 420.0f
+#define IR_NO_TARGET 9999.0f
+// 数字红外的检测状态在遥测中用等效值表示，现场距离由电位器和安装角度决定。
+#define IR_DETECT_MM 200.0f
+#define IR_CONFIRM_CNT 3
 
-/* ---------------------------------------------------------------------
- * 1. 6P 灰度口（板丝印 5V-AD0-AD1-AD2-OUT-GND）
- *
- * 模块 YH-200M 针序：5V-AD2-AD1-AD0-OUT-GND
- *   → 板 AD0 实际接模块 AD2，板 AD2 实际接模块 AD0（AD0/AD2 交叉）
- *
- * 处理方案：不改线、不改板，固件按"模块侧编号"寻址（见 gray8.cpp
- * selectChannel()），把 bit2 写到板 AD0、bit0 写到板 AD2。
- *
- * ★ 禁止在此"修正"为 AD0↔AD0，否则二次反转、8 路全错位。
- *
- * ---------------------------------------------------------------
- * ★T01  这三个引脚 = "板上丝印 AD0/AD1/AD2 那三个针，最终接到 ESP32
- *        哪个 GPIO"，用万用表通断档量。当前 25/26/27 是占位值。
- *        约束：这三个必须是普通 GPIO（不能是 34/35/36/39，它们只输不能出）。
- *        另外 6/7/8/9/10/11 接内部 Flash，也不可用。
- * --------------------------------------------------------------- */
-#define PIN_GRAY_ADDR_BOARD_AD0   25   /* 板 AD0 → 模块 AD2（交叉） */
-#define PIN_GRAY_ADDR_BOARD_AD1   26   /* 板 AD1 → 模块 AD1（直连） */
-#define PIN_GRAY_ADDR_BOARD_AD2   27   /* 板 AD2 → 模块 AD0（交叉） */
-
-/* ★T02  模块 OUT（模拟）接哪个 GPIO。
- *        强制约束：必须是 ADC1 —— 32/33/34/35/36/39 之一。
- *        原因：ESP32 一旦开 WiFi，ADC2 被占，analogRead 会返回 0。
- *        当前 34 是占位值，与其他引脚不冲突即可。 */
-#define PIN_GRAY_OUT              34
-
-/* ★T03  模块 OUT 与 ESP32 之间是否已加 10k/20k 分压？
- *        模块由 5V 供电 → OUT 摆幅可达 5V，而 ADC 上限约 3.1V。
- *        没加分压就直连，会打穿引脚（或长期降级）。
- *        已加：保持 1。没加：先别上电，加了再跑。 */
-#define GRAY_OUT_DIVIDER_OK       0     /* 0 = 未确认 / 未分压（安全默认） */
-
-#define GRAY_SETTLE_US  40      /* 地址切换后等待模拟开关稳定，一般不用改 */
-
-/* ★T04  相邻两个探头中心距（mm），拿卡尺量阵列实物。
- *        校发支架是 28×φ3 @5mm 孔位；若你用了 10mm 间距的模块则填 10。
- *        这个值直接决定"mm 误差"的量纲，填错会让 PD 增益整体偏大/偏小。 */
-#define GRAY_PITCH_MM   10.0f
-
-/* ★T05  阵列是否左右装反（探头 0 在车右侧而非左侧）。
- *        判据：手挡最左边探头，串口最后 8 列里第 1 列变化 → 填 0；
- *              第 8 列变化 → 填 1。 */
-#define GRAY_REVERSED   0
-
-
-/* ---------------------------------------------------------------------
- * 2. 红外避障（左右各一）
- *
- * 实物：MH-Sensor-Series / MH-B（FC-51 同款反射式），数字输出，不是测距模块。
- *   · 检测距离靠板上电位器调，手册 2–30 cm，可靠 2–5 cm
- *   · 检测到目标 → OUT 低电平
- *   · 模块针序 OUT / GND / VCC（与常见 VCC-GND-OUT 相反，插反必烧）
- *   · 接线：VCC→US-L/US-R 的 3V3，GND→GND，OUT→ECHO（TRIG 空）
- *
- * 数字量只有一个"有/无"，所以本工程把它当作"近距触发开关"用：
- * 触发即降速让位，不做距离估计。若要换成真正的测距模块（GP2Y0A21 /
- * VL53L0X），把 IR_KIND 改成 IR_KIND_ANALOG 并填好 LUT 即可，上层不动。
- * ------------------------------------------------------------------- */
-#define IR_KIND_ANALOG   0
-#define IR_KIND_DIGITAL  1
-#define IR_KIND          IR_KIND_DIGITAL
-
-/* ★T06  US-L / US-R 的 ECHO 针（红外 OUT 接这里）分别落在哪个 GPIO。
- *        板上没丝印、也没原理图 → 万用表通断档量"接口针 ↔ 外列排针"。
- *        当前 32/33 是占位值。若这两个正好被灰度 OUT 占了，换别的空脚。
- *        提示：数字量输入对引脚无 ADC 要求，任意空闲 GPIO 都行。
- *
- *        ★ 同一条也要检查「安装角度」——这一项比引脚更容易出错：
- *        障碍物是贴在线**侧面**的（横向 60–150mm），而 MH-B 视锥只有 35°。
- *        两个模块若正对前方，车要到与障碍物并排才照得到，那时再让位已经来不及
- *        （让位 95mm 需要约 410ms / 前进 85mm）。
- *        正确装法：左右模块各向外偏转 20–30°，装在前角，让视线斜着扫出去，
- *        才能在车距障碍物 150–300mm 时就发现它。
- *        判据：车停在距障碍物 200mm 处，正对且左右各偏 100mm 摆放，串口
- *        dl/dr 必须有反应；没反应就是角度不够或电位器没调到位。 */
-#define PIN_IR_L         32
-#define PIN_IR_R         33
-
-/* ★T07  （可选）板载 LED / 按键 GPIO。不确定就留着，不影响主逻辑。
- *        2 = 多数 DevKitC 的板载蓝灯；0 = BOOT 键（低有效）。 */
-#define PIN_LED  2
-#define PIN_BTN  0
-
-#define IR_DIGITAL_ACTIVE_LOW  1     /* 数字型：1=低电平表示检测到目标 */
-
-/* 数字量只有"有/无"，下面两个阈值只用来做状态机判断：
- *   触发 = 读数 < IR_TRIGGER_MM；解除 = 读数 > IR_CLEAR_MM（迟滞，防反复触发）
- * 真正的反应距离由模块上的电位器决定 —— 装好后务必调到最大再实测。
- * 实测值写进 README，别凭手册的 30 cm 想当然（深色障碍物会明显缩短）。
- *
- * ★T19  这个值请用实测替换（见清单 D 项）。 */
-#define IR_TRIGGER_MM    260.0f
-#define IR_CLEAR_MM      420.0f
-#define IR_NO_TARGET     9999.0f     /* 无目标时的返回值 */
-#define IR_DETECT_MM     200.0f      /* 数字型触发时上报的等效距离 */
-
-/* 触发确认：必须连续 N 个控制周期（N×5ms）都判定"有障碍"，才真正进入避障。
- * 单周期触发在 300mm/s 下只有 1.5mm 的判定窗口，一次反射抖动就会误触发。
- * 代价：确认延迟 3×5=15ms ≈ 前进 4.5mm，可忽略。
- *
- * ⚠ 注意它**不能**滤掉赛道边的赛段完成标识（120×50×120 立柱）：那是持续存在
- *   的目标，会一直触发。要区分只能靠安装角度 + 电位器，见 ★T06 与清单 §D。 */
-#define IR_CONFIRM_CNT   3
-
-/* 模拟型换算表：ADC 计数（12bit, 3.1V 满量程）→ 毫米
- * GP2Y0A21 典型曲线，必须用实物标定后修正，深色障碍物量程会明显缩短
- * （仅当 IR_KIND 改为 ANALOG 时才用到） */
-static const uint16_t IR_LUT_ADC[] = { 528, 660, 920, 1250, 1980, 2640, 4095 };
-static const uint16_t IR_LUT_MM[]  = { 800, 600, 400,  300,  200,  150,  100 };
 #define IR_LUT_SIZE 7
+static const uint16_t IR_LUT_ADC[IR_LUT_SIZE] = {528, 660, 920, 1250, 1980, 2640, 4095};
+static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 100};
 
+// 按原理图的 ESP32 侧 TX/RX 定义。接线前核对驱动板端，5 V TX 需降电平。
+#define PIN_MOTOR_TX 17
+#define PIN_MOTOR_RX 16
+#define MOTOR_UART_BAUD 115200
+#define MOTOR_FRAME_MS 20
 
-/* ---------------------------------------------------------------------
- * 3. 四路电机：每路 2 线（A = 调速/PWM，B = 方向）
- *
- * 黑板电机口丝印 `M- 5V A B GND M+`，这里按"两线控制"接：
- *   A（板上 M-）→ PWM
- *   B（板上 M+）→ 方向电平
- * 若实测是"双 PWM 反相"（locked-antiphase）驱动，把 MOTOR_WIRING 改成 1。
- *
- * 同侧两台电机并联（左右各 2 路并联驱动），提高电流余量。
- *
- * ★T08  这 8 个引脚全部是占位值，必须实测。量"黑板电机口 A/B ↔ ESP32 外列
- *        排针"的通断。命名约定：FL 左前、RL 左后、FR 右前、RR 右后。
- *        约束：避开 34/35/36/39（只输入）、6–11（Flash）。当前这套占位值
- *        本身不冲突，但仍需按实际走线替换。
- * ------------------------------------------------------------------- */
-#define PIN_M_FL_A  23
-#define PIN_M_FL_B  22
-#define PIN_M_RL_A  21
-#define PIN_M_RL_B  19
-#define PIN_M_FR_A  18
-#define PIN_M_FR_B  17
-#define PIN_M_RR_A  16
-#define PIN_M_RR_B  4
+// A 左前、B 右前、C 左后、D 右后。按驱动手册，四路正值时车向前。
+#define MOTOR_DIR_A 1
+#define MOTOR_DIR_B 1
+#define MOTOR_DIR_C 1
+#define MOTOR_DIR_D 1
 
-/* ★T14  驱动方式二选一，实测判定：
- *        给 A 输出 PWM、B 保持低电平，轮子能双向转 → PWM_DIR（默认）
- *        必须 A/B 互补才转（单给 A 不转）    → LOCKED_ANTIPHASE */
-#define MOTOR_WIRING_PWM_DIR           0
-#define MOTOR_WIRING_LOCKED_ANTIPHASE  1
-#define MOTOR_WIRING                   MOTOR_WIRING_PWM_DIR
+// 控制量为 PWM 千分比。每个轮子的限幅覆盖循迹、差速、回线与倒转。
+#define MOTOR_MAX_PWM 240
+#define MOTOR_SLEW 6
+constexpr float WHEEL_DIAMETER_MM = 45.0f;
+constexpr float MOTOR_RATED_RPM = 500.0f;
+constexpr float MOTOR_RATED_V = 6.0f;
+constexpr float BATTERY_FULL_V = 8.4f; // 2S 锂电池
+constexpr float ESTIMATED_MAX_MMPS =
+    WHEEL_DIAMETER_MM * 3.14159265f * MOTOR_RATED_RPM / 60.0f *
+    (BATTERY_FULL_V / MOTOR_RATED_V) * (MOTOR_MAX_PWM / 1000.0f);
+static_assert(MOTOR_MAX_PWM > 0 && ESTIMATED_MAX_MMPS < 500.0f,
+              "PWM cap exceeds the estimated speed budget");
 
-/* ★T15  方向极性。上电首次试转时若某侧在 cmd>0 时后退 → 填 0 取反。
- *        逐轮检查：cmd 正值应让车前进。四轮都要过一遍。 */
-#define MOTOR_DIR_ACTIVE_HIGH          1
+// set v 的 1.0 对应上面的 PWM 限幅。默认 0.50 对应 12% PWM。
+#define CTRL_PERIOD_US 5000
+#define V_BASE_DEFAULT 0.50f
+#define V_AVOID 0.43f
+#define V_SEARCH 0.23f
+#define KP_DEFAULT 2.5f
+#define KD_DEFAULT 0.025f
+#define STEER_MAX 100
+#define CURVE_REF_MM 40.0f
+#define CURVE_DERATE 0.35f
 
+#define LINE_WEIGHT_MIN 0.15f
+#define LOST_SUM_W 0.80f
+#define ALLBLACK_MIN 0.85f
+#define FINISH_BLACK_N 6
+#define ALLBLACK_HOLD 3
 
-/* ---------------------------------------------------------------------
- * 4. 电机与 PWM
- *
- * 供电未确认 → 按最保守写：3S 11.1V 直供 6V 电机，占空比封顶 50%
- * （等效约 5.6V）。
- *
- * ★T13  确认供电后改 MOTOR_MAX_DUTY：
- *          3S 11.1V 直供 6V 电机  → 512（≈50%，当前值，安全）
- *          黑板已降压到 6V         → 900（≈88%，速度上一个台阶）
- *        判断方法：万用表量黑板电机口的 5V/M+ 脚对地电压，随占空比变化
- *        则说明有降压；恒等于电池电压则没有。
- *
- * ★T17  车速换算复核（不需要改代码，只用来算 T20 的速度系数）：
- *        轮径 φ45mm → 周长 141.4mm；电机 12GA-N20 6V 500rpm（30:1）
- *        车速 = 2.356 × rpm (mm/s)
- *          空载 500rpm → 1178 mm/s   （远超需要，所以 PWM 必须限幅）
- *          负载 400rpm →  942 mm/s
- *        目标 250–400 mm/s → 速度系数 0.21–0.42（以 MOTOR_MAX_DUTY 为 1.0）
- *        若实测轮子是别的直径，按 周长×rpm/60 重算，别照抄。
- * ------------------------------------------------------------------- */
-#define PWM_FREQ_HZ      20000   /* >16k 避开可听噪声 */
-#define PWM_RES_BITS     10      /* 1023 级，20kHz 下足够 */
-#define PWM_FULL         1023
-#define MOTOR_MAX_DUTY   512     /* 50% 封顶，保守值 —— 见 ★T13 */
-#define MOTOR_SLEW       45      /* 每周期最大变化量，防电流冲击 */
+// 轮外宽 152mm，沿用原清单的 32.5mm 余量。探头外伸与绕障时序现场复核。
+#define AVOID_SHIFT_MM 108.5f
+#define AVOID_SHIFT_RATE 230.0f
+// 轮外长 143mm，最大障碍深 150mm。低速绕障暂按约 350mm 的通过距离整定。
+#define AVOID_BLIND_MS 2500
+#define AVOID_TIMEOUT_MS 5500
+#define AVOID_COOLDOWN_MS 450
+#define SEARCH_STEER 60
 
-/* ★T16  起动死区：慢慢加大占空比，轮子刚开始转的那个值。
- *        N20 典型 40–80（1023 制）。四轮分别测，取最大值 +5 余量。
- *        填小了：低速段车子不动；填大了：低速顿挫。 */
-#define MOTOR_DEADZONE   58
-
-
-/* ---------------------------------------------------------------------
- * 5. 循迹控制（速度都是"占空比系数"，1.0 = MOTOR_MAX_DUTY）
- * ------------------------------------------------------------------- */
-#define CTRL_PERIOD_US   5000    /* 5 ms 控制周期 */
-
-/* ★T20  基准速度。按 "目标 mm/s ÷ (2.356 × 空载rpm) ÷ 供电折算" 估算：
- *        期望 350 mm/s、MOTOR_MAX_DUTY=512（等效 6V、负载 400rpm ≈ 942 mm/s）
- *        → 0.30 左右。先按 0.20 慢跑，稳定后逐步加。
- * ★T21  Kp/Kd 现场调：先 Kd=0，Kp 从 4 加到开始画龙，再加 Kd 压住。 */
-#define V_BASE_DEFAULT   0.30f   /* 基准速度 ≈ 370 mm/s，实测标定 */
-#define V_AVOID          0.22f   /* 避障段降速 */
-#define V_SEARCH         0.18f   /* 丢线搜索降速 */
-
-#define KP_DEFAULT       8.0f    /* 占空比 / mm */
-#define KD_DEFAULT       0.40f   /* 占空比 / (mm/s) */
-#define STEER_MAX        330     /* 转向差速限幅 */
-
-#define CURVE_REF_MM     40.0f   /* 误差超过此值视为急弯 */
-#define CURVE_DERATE     0.35f   /* 急弯最多降速 35% */
-
-
-/* ---------------------------------------------------------------------
- * 6. 线判定
- * ------------------------------------------------------------------- */
-#define LINE_WEIGHT_MIN  0.15f   /* 单路黑度低于此值不计入重心 */
-#define LOST_SUM_W       0.80f   /* 8 路黑度之和低于此值 → 丢线（全白） */
-
-/* 起终点判定：PPT 第 9 页 —— 终点线 20×500，且与循迹线成角度相连。
- * 车如果斜着过线，8 路不会同时变黑（原来的"8 路全黑"太严，可能冲过线都不停车，
- * 直接丢掉 20 分停止分）。改成"数够 N 路压黑"就判。
- *   N=6：斜 30° 过线时也能满足；正常循迹时 20mm 线最多压 3 路，不会误判。 */
-#define ALLBLACK_MIN     0.85f   /* 单路黑度高于此值算"这一路压在黑上" */
-#define FINISH_BLACK_N   6       /* ≥N 路同时压黑 → 认定起点/终点横线 */
-#define ALLBLACK_HOLD    3       /* 需连续 N 个周期（15 ms）才认定，防抖动 */
-
-
-/* ---------------------------------------------------------------------
- * 7. 避障时序（横向让位策略）
- *
- * 障碍物贴线单侧摆放，车向另一侧偏移让开。
- * 让位量超出 8 路视场（±35mm），所以必须分三段：
- *   SHIFT   灰度还在视场内，用偏移目标做 PD 平移
- *   BLIND   线已出视场，短距直行通过障碍物
- *   RECOVER 拉回中心 + 蛇形搜索重新捕获黑线
- *
- * ---------------------------------------------------------------------
- * ★T11  障碍物真实尺寸（实训 PPT 第 11–14 页，"长×宽×高"，3D 打印件）
- *        —— 这条不用你量，PPT 已给：
- *
- *   编号  名称                      长×宽×高(mm)    赛段
- *   1     敦煌莫高窟                150×100×150     1 西安→敦煌
- *   2     新疆阿凡提                60× 60×150      2 敦煌→喀什
- *   3     德黑兰自由纪念塔          120× 70×150     3 喀什→巴格达
- *   4     伊斯坦布尔圣索菲亚大教堂  110×100×170     4 巴格达→罗马，底部内嵌 1kg 铁块
- *
- *        每条随机放置在循迹线的任意一侧，摆放姿态也随机 →
- *        沿行进方向的"深度"最多 150mm（1 号长边横置），横向占地也最多 150mm。
- *        设计一律按最坏情况「深度 150」算。
- * ---------------------------------------------------------------------
- *
- * ★T09  车体实际宽度（mm，含轮子最外沿），拿卡尺量整车（V3 底盘 125 宽）。
- *
- * ★T10  AVOID_SHIFT_MM：障碍物在线的一侧，车只需要让自己的车身退出线的另一侧。
- *        = 车半宽(62.5) + 线到车侧壁的间隙(32.5) = 95
- *        即让开后车身距黑线中心还有 32.5mm 余量。
- *        车更窄 → 可减小，让位越少越省时间（时间分 40×t1/t2）。
- *
- * ★T12  AVOID_BLIND_MS：盲走距离必须大于「障碍深度 + 车长」，否则车还没
- *        完全越过障碍就回拉，车尾会扫到障碍角。
- *
- *        盲走距离 = 障碍深度 + 车长(150) + 余量(50)
- *        盲走车速 = V_AVOID × SPEED_FULL_MMPS = 0.22 × 942 ≈ 207 mm/s
- *        时长(ms) = 盲走距离 / 207 × 1000
- *
- *          障碍  深度   盲走距离   理论时长   建议值
- *          1     150    350mm      1690ms     1900  ← 默认取这个
- *          2      60    260mm      1250ms     1300
- *          3      70    270mm      1300ms     1350
- *          4     100    300mm      1450ms     1500
- *
- *        默认 1900 是按最坏的 1 号算的。代价是过小障碍时多盲走 ~0.2s；
- *        但撞到障碍直接丢 10 分，多盲走只损失时间分，所以取保守值。
- *        实测哪一段明显发飘，再按上表下调。
- *
- * ★T22  下面几个时间/速率是"估出来的初值"，必须实跑标定。现象 → 调整：
- *        车头擦到障碍        → AVOID_SHIFT_MM 加大，或 SHIFT_RATE 加快
- *        让位过头、回不来    → AVOID_SHIFT_MM 减小
- *        刚过障碍就回拉、车尾擦到 → AVOID_BLIND_MS 加大
- *        过完还在直行、跑偏远 → AVOID_BLIND_MS 减小
- *        同一个障碍连触发两次 → AVOID_COOLDOWN_MS 加大
- * ------------------------------------------------------------------- */
-
-/* 满占空比时的车速，用来把"毫米"换算成"毫秒"。
- * 由 轮周长 141.4mm × 负载转速 400rpm 得 942 mm/s（MOTOR_MAX_DUTY=512，等效 6V）。
- * 若 T13 改成 900（真 6V 供电），这里要同步改成 942×900/512 ≈ 1656。 */
-#define SPEED_FULL_MMPS    942.0f
-
-#define AVOID_SHIFT_MM     95.0f   /* 让位量 = 车半宽 62.5 + 间隙 32.5 */
-#define AVOID_SHIFT_RATE   230.0f  /* 偏移目标变化速率 mm/s，95mm 约 0.41s 走完 */
-#define AVOID_BLIND_MS     1900    /* 盲走时长，按最坏障碍 150mm 深 + 车长算 */
-#define AVOID_BLIND_MIN_MS 120     /* 盲走最短时间，防误退 */
-#define AVOID_TIMEOUT_MS   4500    /* 单次避障超时保护（须 > BLIND + SHIFT） */
-#define AVOID_COOLDOWN_MS  450     /* 避障结束后冷却，防重复触发 */
-#define SEARCH_STEER       170     /* 回线搜索的转向偏置（占空比） */
-
-
-/* ---------------------------------------------------------------------
- * 8. 起终点与启动
- * ------------------------------------------------------------------- */
-/* ★T23  ARM_WAIT_MS：上电后等多久自动起步。放到起跑线后要有时间松手，
- *        比赛现场建议 3000–5000，调试时 2000。 */
-#define ARM_WAIT_MS      2000    /* 上电等待，期间车停在起始线上 */
-#define FINISH_GUARD_MS  1200    /* 起始段屏蔽全黑，避免被起始线误判终点 */
-#define LOST_CONFIRM_MS  45      /* 丢线确认时间 */
-#define LOST_REVERSE_MS  900     /* 搜索未果后反向 */
-#define LOST_GIVEUP_MS   9000    /* 搜索超时 → 停车 */
+// 收到启动命令后留两秒放车。复位后一直停车，直到黑白校准并明确启动。
+#define ARM_WAIT_MS 2000
+#define START_V_MAX 0.50f     // 起步阶段最多 12% PWM
+#define START_FIND_MS 2400    // 从线外寻找起始横线，超时停车
+#define STRIPE_SWEEP_MS 400   // 允许斜交横线在短时间内扫过多路探头
+#define START_STRAIGHT_EXIT_MS 100 // 连续看到正常线后再接入差速转向
+#define START_CLEAR_MS 1800   // 等效 12% PWM 的前进时间，实车复核车尾是否过线
+#define START_CLEAR_TIMEOUT_MS 9000
+#define START_GAP_MS 550      // 离开横线后，允许短暂的白底间隙
+#define START_OBSTACLE_MS 100 // 过滤计时门等短脉冲，持续有障碍则暂停起步
+#define LOST_CONFIRM_MS 45
+#define LOST_REVERSE_MS 900
+#define LOST_GIVEUP_MS 9000

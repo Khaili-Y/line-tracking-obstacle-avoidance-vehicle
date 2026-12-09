@@ -11,6 +11,7 @@ LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
     r.lost      = true;
     r.all_black = false;
     r.active    = 0;
+    r.black_mask = 0;
 
     float   sum_w  = 0.0f;
     float   sum_wx = 0.0f;
@@ -22,7 +23,10 @@ LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
         if (n < 0.0f) n = 0.0f;
         if (n > 1.0f) n = 1.0f;
 
-        if (n > ALLBLACK_MIN) nblack++;
+        if (n > ALLBLACK_MIN) {
+            r.black_mask |= 1u << i;
+            ++nblack;
+        }
 
         if (n <= LINE_WEIGHT_MIN) continue;   /* 白底噪声不进重心 */
 

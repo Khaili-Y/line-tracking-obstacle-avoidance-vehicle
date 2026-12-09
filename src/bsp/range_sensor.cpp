@@ -30,26 +30,18 @@ float RangeSensor::lutToMm(uint16_t adc) const {
 
 float RangeSensor::readMm(uint8_t which) {
     uint8_t pin = (which == 0) ? PIN_IR_L : PIN_IR_R;
-    float raw_mm;
 
 #if IR_KIND == IR_KIND_ANALOG
-    uint16_t adc = (uint16_t)analogRead(pin);
-    raw_mm = lutToMm(adc);
-#else
-    int lv = digitalRead(pin);
-#if IR_DIGITAL_ACTIVE_LOW
-    bool hit = (lv == LOW);
-#else
-    bool hit = (lv == HIGH);
-#endif
-    raw_mm = hit ? IR_DETECT_MM : IR_NO_TARGET;
-#endif
-
-    /* 一阶滤波：障碍判定不需要快，抗单次跳变更重要 */
+    const float raw_mm = lutToMm((uint16_t)analogRead(pin));
     if (filt_[which] < 0.0f || raw_mm >= IR_NO_TARGET) {
         filt_[which] = raw_mm;
     } else {
         filt_[which] += 0.35f * (raw_mm - filt_[which]);
     }
     return filt_[which];
+#else
+    // 数字红外只报告检测状态，连续命中由循迹状态机确认。
+    const bool hit = digitalRead(pin) == (IR_DIGITAL_ACTIVE_LOW ? LOW : HIGH);
+    return hit ? IR_DETECT_MM : IR_NO_TARGET;
+#endif
 }

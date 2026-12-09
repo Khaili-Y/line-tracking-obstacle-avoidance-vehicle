@@ -33,18 +33,18 @@ float Avoider::speedScale() const {
     }
 }
 
-void Avoider::update(float dL, float dR, const LineInfo& line, float dt) {
-    if (!active()) return;
+void Avoider::update(const LineInfo& line, float dt) {
+    if (!active() || timedOut()) return;
 
     float dtms = dt * 1000.0f;
     t_       += dtms;
     t_total_ += dtms;
 
-    /* 超时兜底：卡住就交回给 FSM 的丢线搜索，避免死等 */
-    if (t_total_ > AVOID_TIMEOUT_MS) { cancel(); return; }
+    if (t_total_ > AVOID_TIMEOUT_MS) {
+        phase_ = PH_TIMEOUT;
+        return;
+    }
 
-    /* 障碍侧的距离：判断是否已经开过去 */
-    float d_obst = (side_ > 0) ? dR : dL;
     /* 让位方向与障碍侧相反：障碍在右(+1) → offset 取正 → 车向左 */
     float target = (float)side_ * shift_mm_;
 
@@ -52,15 +52,9 @@ void Avoider::update(float dL, float dR, const LineInfo& line, float dt) {
         case PH_SHIFT:
             offset_ = moveToward(offset_, target, AVOID_SHIFT_RATE * dt);
 
-            /* 线跑出视场了 → 后面只能开环 */
+            /* 线跑出视场后进入直行通过阶段。单侧红外可能在并排时解除触发。 */
             if (line.lost) {
                 phase_ = PH_BLIND;
-                t_ = 0.0f;
-                break;
-            }
-            /* 障碍物已经落到车后（或足够远）→ 直接回线 */
-            if (d_obst > IR_CLEAR_MM && t_ > (float)AVOID_BLIND_MIN_MS) {
-                phase_ = PH_RECOVER;
                 t_ = 0.0f;
             }
             break;
@@ -80,7 +74,7 @@ void Avoider::update(float dL, float dR, const LineInfo& line, float dt) {
             /* 线还没找到时不拉偏移（拉了也没用），交给 FSM 搜索 */
             if (!line.lost) {
                 /* 关键：首帧把偏移设成实测位置，令误差 e = 0，
-                 * 避免"刚抓回线就被要求再横移 95mm"的剧烈甩头 */
+                 * 避免刚抓回线就被要求重新横移 */
                 if (!rec_init_) {
                     offset_   = line.pos_mm;
                     rec_init_ = true;

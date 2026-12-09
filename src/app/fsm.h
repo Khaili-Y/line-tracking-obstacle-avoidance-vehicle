@@ -8,14 +8,16 @@
 
 /* 顶层状态机
  *
- *   ARM  ──2s──▶ TRACK ──障碍──▶ AVOID ──完成──▶ TRACK
+ *   ARM ──▶ START ──▶ START_CLEAR ──▶ TRACK ──障碍──▶ AVOID
  *                   │
  *                   ├──丢线──▶ LOST ──找回──▶ TRACK
  *                   └──全黑──▶ FINISH（停车）
  */
 class Fsm {
 public:
-    enum State : uint8_t { ST_ARM = 0, ST_TRACK, ST_AVOID, ST_LOST, ST_FINISH };
+    enum State : uint8_t {
+        ST_ARM = 0, ST_START, ST_START_CLEAR, ST_TRACK, ST_AVOID, ST_LOST, ST_FINISH, ST_START_TIMEOUT
+    };
 
     using Cmd = Tracker::Cmd;   /* 与 Tracker 共用，避免两套结构体互相转换 */
 
@@ -29,10 +31,13 @@ public:
     Tracker& tracker() { return trk_; }
     Avoider& avoider() { return avo_; }
 
-    bool  finished()   const { return st_ == ST_FINISH; }
+    bool  finished()   const { return st_ == ST_FINISH || st_ == ST_START_TIMEOUT; }
     float runMs()      const { return run_ms_; }
 
 private:
+    bool stripeDetected(const LineInfo& line, float dtms, uint8_t min_active);
+    void resetStripe();
+    Cmd updateStart(const LineInfo& line, float dt);
     Cmd searchSteer(float dir, float v);
 
     State   st_      = ST_ARM;
@@ -40,7 +45,12 @@ private:
     Avoider avo_;
 
     uint32_t boot_ms_ = 0;
-    float run_ms_     = 0.0f;   /* 从 ARM 结束读秒，仅用于终点屏蔽与成绩打印 */
+    float run_ms_     = 0.0f;    /* 从识别起始横线开始累计有效控制周期 */
+    float start_ms_ = 0.0f;
+    float sweep_ms_ = 0.0f;
+    float clear_ms_ = 0.0f;
+    float start_obstacle_ms_ = 0.0f;
+    uint8_t sweep_mask_ = 0;
 
     float lost_ms_       = 0.0f;
     float lost_search_ms_= 0.0f;
@@ -49,6 +59,7 @@ private:
 
     uint8_t black_cnt_ = 0;
     uint8_t obst_cnt_  = 0;     /* 红外连续命中计数，滤掉赛段标识/计时门的闪断误触发 */
+    uint8_t both_cnt_  = 0;
 
     /* 障碍触发的迟滞：进了触发区就锁住，等距离回到 IR_CLEAR_MM 以外才允许再次触发
      * 否则避障途中贴着障碍物走，会被反复触发 */

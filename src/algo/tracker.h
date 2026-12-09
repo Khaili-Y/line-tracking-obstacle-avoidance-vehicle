@@ -9,7 +9,8 @@ public:
 
     void  reset();
     void  setGains(float kp, float kd);
-    void  setBaseSpeed(float v);          /* 占空比系数，1.0 = MOTOR_MAX_DUTY */
+    void  setBaseSpeed(float v);          /* 占空比系数，1.0 = MOTOR_MAX_PWM */
+    float baseSpeed() const { return base_v_; }
 
     /* pos_mm      : 线相对车中心位置，>0 线在右
      * offset_mm   : 期望的横向偏移（避障时用），控制目标变成 pos ≈ offset
@@ -24,5 +25,5 @@ private:
     PD      pd_;
     float   prev_e_   = 0.0f;
     bool    first_    = true;
-    float   base_v_   = 0.30f;
+    float   base_v_   = 0.0f;
 };

@@ -1,7 +1,7 @@
 #pragma once
 #include <math.h>
 
-/* 通用 PD（本车没有编码器，速度不是必需的环，D 项用误差变化率代替） */
+/* 循迹 PD，D 项用位置误差变化率。 */
 class PD {
 public:
     void setGains(float kp, float kd) { kp_ = kp; kd_ = kd; }

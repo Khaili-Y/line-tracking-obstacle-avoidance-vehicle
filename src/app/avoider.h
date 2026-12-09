@@ -5,7 +5,7 @@
 
 /* 避障：横向让位三段式
  *
- *   障碍在右 → 车向左让（offset 为正，控制目标变成 pos ≈ +95mm）
+ *   障碍在右 → 车向左让（offset 为正，控制目标变成 pos ≈ +shift_mm_）
  *   障碍在左 → 车向右让
  *
  *   SHIFT   灰度仍在视场内，靠偏移目标把车平移到线的一侧
@@ -14,15 +14,16 @@
  */
 class Avoider {
 public:
-    enum Phase : uint8_t { PH_NONE = 0, PH_SHIFT, PH_BLIND, PH_RECOVER };
+    enum Phase : uint8_t { PH_NONE = 0, PH_SHIFT, PH_BLIND, PH_RECOVER, PH_TIMEOUT };
 
     void trigger(int8_t obstacle_side);      /* +1 障碍在右，-1 在左 */
     void cancel();
-    void update(float dL, float dR, const LineInfo& line, float dt);
+    void update(const LineInfo& line, float dt);
 
     bool  active()       const { return phase_ != PH_NONE; }
     Phase phase()        const { return phase_; }
     bool  straightMode() const { return phase_ == PH_BLIND; }
+    bool  timedOut()     const { return phase_ == PH_TIMEOUT; }
 
     float offsetMm()   const { return offset_; }
     float speedScale() const;

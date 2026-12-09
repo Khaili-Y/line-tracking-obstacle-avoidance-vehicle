@@ -9,6 +9,7 @@ struct LineInfo {
     bool    lost;       /* 全白 → 线不在视场内 */
     bool    all_black;  /* 全黑 → 起终点横线 / 大面积黑 */
     uint8_t active;     /* 参与重心计算的探头数 */
+    uint8_t black_mask; /* 各探头的压黑状态，用于识别斜扫起始横线 */
 };
 
 /* norm : 8 路黑度，0 = 白，1 = 黑；pitch_mm：探头间距 */

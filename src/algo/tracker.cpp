@@ -31,17 +31,17 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
     float vf = base_v_ * speed_scale;
     vf *= (1.0f - CURVE_DERATE * clampf(fabsf(e) / CURVE_REF_MM, 0.0f, 1.0f));
 
-    int base = (int)(vf * (float)MOTOR_MAX_DUTY + 0.5f);
+    int base = (int)(vf * (float)MOTOR_MAX_PWM + 0.5f);
 
     Cmd c;
-    c.left  = clamp_i16(base + (int)u, -MOTOR_MAX_DUTY, MOTOR_MAX_DUTY);
-    c.right = clamp_i16(base - (int)u, -MOTOR_MAX_DUTY, MOTOR_MAX_DUTY);
+    c.left  = clamp_i16(base + (int)u, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+    c.right = clamp_i16(base - (int)u, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
     return c;
 }
 
 Tracker::Cmd Tracker::straight(float v) {
-    int base = (int)(clampf(v, 0.0f, 1.0f) * (float)MOTOR_MAX_DUTY + 0.5f);
+    int base = (int)(clampf(v, 0.0f, 1.0f) * (float)MOTOR_MAX_PWM + 0.5f);
     Cmd c;
-    c.left = c.right = clamp_i16(base, -MOTOR_MAX_DUTY, MOTOR_MAX_DUTY);
+    c.left = c.right = clamp_i16(base, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
     return c;
 }
