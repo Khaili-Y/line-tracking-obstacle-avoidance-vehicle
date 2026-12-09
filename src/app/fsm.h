@@ -11,7 +11,7 @@
  *   ARM ──▶ START ──▶ START_CLEAR ──▶ TRACK ──障碍──▶ AVOID
  *                   │
  *                   ├──丢线──▶ LOST ──找回──▶ TRACK
- *                   └──全黑──▶ FINISH（停车）
+ *                   └──终点横线──▶ FINISH（停车）
  */
 class Fsm {
 public:
@@ -35,7 +35,7 @@ public:
     float runMs()      const { return run_ms_; }
 
 private:
-    bool stripeDetected(const LineInfo& line, float dtms, uint8_t min_active);
+    bool stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active);
     void resetStripe();
     Cmd updateStart(const LineInfo& line, float dt);
     Cmd searchSteer(float dir, float v);
@@ -51,6 +51,8 @@ private:
     float clear_ms_ = 0.0f;
     float start_obstacle_ms_ = 0.0f;
     uint8_t sweep_mask_ = 0;
+    uint8_t stripe_wide_cnt_ = 0;
+    bool stripe_split_seen_ = false;
 
     float lost_ms_       = 0.0f;
     float lost_search_ms_= 0.0f;

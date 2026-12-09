@@ -20,6 +20,19 @@ static Fsm         g_fsm;
 static uint32_t g_last_us = 0;
 static uint32_t g_cyc     = 0;
 static bool     g_paused  = true;
+static uint8_t  g_test_channel = 0xff;
+static int16_t  g_test_pwm = 0;
+static uint32_t g_test_until_ms = 0;
+#if DEBUG_CMDS
+static bool     g_manual  = false;
+static bool     g_manual4 = false;
+static int16_t  g_man_l   = 0;
+static int16_t  g_man_r   = 0;
+static int16_t  g_man4[4] = {0, 0, 0, 0};
+static uint32_t g_man_ms  = 0;
+static bool     g_tele    = true;
+#define MANUAL_TIMEOUT_MS 3000
+#endif
 
 /* 可在线调的可调参数 */
 static float g_kp     = KP_DEFAULT;
@@ -43,10 +56,16 @@ static void applyParams() {
 
 static void stopRun() {
     g_paused = true;
+    g_test_channel = 0xff;
+    g_test_pwm = 0;
+#if DEBUG_CMDS
+    g_manual = g_manual4 = false;
+#endif
     g_motor.brake();
 }
 
 static void startRun() {
+    stopRun();
     if (!g_gray.calibrated()) {
         Serial.println("# calibrate first: calw, then calb");
         return;
@@ -55,7 +74,6 @@ static void startRun() {
         Serial.println("# set a positive speed before start");
         return;
     }
-    g_motor.brake();
     g_fsm.reset();
     applyParams();
     g_paused = false;
@@ -64,25 +82,13 @@ static void startRun() {
 
 /* ---------------- 调试命令（DEBUG_CMDS=1 才有） ---------------- */
 #if DEBUG_CMDS
-static bool     g_manual  = false;   /* true 时绕过状态机，直接按手动值输出 */
-static bool     g_manual4 = false;   /* true 时按 A/B/C/D 四路独立输出 */
-static int16_t  g_man_l   = 0;
-static int16_t  g_man_r   = 0;
-static int16_t  g_man4[4] = {0, 0, 0, 0};
-static uint32_t g_man_ms  = 0;
-static bool     g_tele    = true;    /* 10Hz 遥测开关 */
-
-#define MANUAL_TIMEOUT_MS 3000
-
 /* 返回 true 表示这一拍已经由手动模式输出，主循环不要再碰电机。
  * 必须有超时：`m` 之后如果串口断了或人手离开了，车不能一路跑下去。 */
 static bool manualDrive() {
     if (!g_manual) return false;
 
     if (millis() - g_man_ms > MANUAL_TIMEOUT_MS) {
-        g_manual  = false;
-        g_manual4 = false;
-        g_motor.brake();
+        stopRun();
         Serial.println("# manual timeout, brake");
         return true;              // 这一拍已经刹了，别再让状态机接手覆盖
     }
@@ -93,6 +99,7 @@ static bool manualDrive() {
 }
 
 static void manualArm(bool four) {
+    stopRun();
     g_manual  = true;
     g_manual4 = four;
     g_man_ms  = millis();
@@ -105,6 +112,7 @@ static void dbgHelp() {
     Serial.println("# batt       VBAT 引脚 mV / 电压 / comp 系数");
     Serial.println("# m L R      手动左右千分比, 3s 自动刹车");
     Serial.println("# mp A B C D 四路独立千分比, 用来对轮子/测极性, 3s 自动刹车");
+    Serial.println("# test a 180 单轮点动, 1s 自动刹车, 方向补偿有效, 仅限架空");
     Serial.println("# moff       退出手动并刹车");
     Serial.println("# led        翻转板载 LED");
     Serial.println("# tele 0/1   关/开 10Hz 遥测");
@@ -122,6 +130,10 @@ static void execCmd(const char* s) {
         g_gray.captureBlack();
         Serial.printf("# black captured, valid=%d\n", g_gray.calibrated() ? 1 : 0);
         if (g_gray.calibrated()) Serial.println("# send save to keep it after power off");
+    } else if (!strcmp(s, "save")) {
+        stopRun();
+        if (g_gray.saveCal()) Serial.println("# calibration saved to NVS");
+        else                  Serial.println("# nothing to save: calibrate first");
     } else if (!strcmp(s, "stop")) {
 #if DEBUG_CMDS
         g_manual  = false;
@@ -138,6 +150,25 @@ static void execCmd(const char* s) {
         Serial.printf("# triml=%.3f trimr=%.3f pwm_cap=%d batt=%.2fV comp=%.3f\n",
                       g_trim_l, g_trim_r, MOTOR_MAX_PWM,
                       g_batt.volts(), g_batt.compScale());
+        Serial.printf("# motor_tx=%d motor_rx=%d motor_baud=%d\n",
+                      PIN_MOTOR_TX, PIN_MOTOR_RX, MOTOR_UART_BAUD);
+#if DEBUG_CMDS
+    } else if (!strncmp(s, "test ", 5)) {
+        char channel, extra;
+        int pwm;
+        if (sscanf(s + 5, "%c %d %c", &channel, &pwm, &extra) != 2 ||
+            channel < 'a' || channel > 'd' || pwm == 0 ||
+            pwm < -MOTOR_MAX_PWM || pwm > MOTOR_MAX_PWM) {
+            Serial.printf("# usage: test a|b|c|d pwm (-%d..%d, nonzero); raised wheels only\n",
+                          MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+            return;
+        }
+        stopRun();
+        g_test_channel = channel - 'a';
+        g_test_pwm = pwm;
+        g_test_until_ms = millis() + MOTOR_TEST_MS;
+        Serial.printf("# test %c pwm=%d ms=%d\n", channel, pwm, MOTOR_TEST_MS);
+#endif
     } else if (!strncmp(s, "set ", 4)) {
         char name[12], extra;
         float val;
@@ -221,9 +252,7 @@ static void execCmd(const char* s) {
             Serial.println("# usage: mp 20 0 0 0");
         }
     } else if (!strcmp(s, "moff")) {
-        g_manual  = false;
-        g_manual4 = false;
-        g_motor.brake();
+        stopRun();
         Serial.println("# manual off, brake");
     } else if (!strcmp(s, "led")) {
         digitalWrite(PIN_LED, !digitalRead(PIN_LED));
@@ -232,9 +261,6 @@ static void execCmd(const char* s) {
         int v = 1;
         if (sscanf(s + 4, "%d", &v) == 1) g_tele = (v != 0);
         Serial.printf("# telemetry %s\n", g_tele ? "on" : "off");
-    } else if (!strcmp(s, "save")) {
-        if (g_gray.saveCal()) Serial.println("# calibration saved to NVS");
-        else                  Serial.println("# nothing to save: calibrate first");
 #endif
     } else {
         Serial.println("# cmd?");
@@ -277,14 +303,26 @@ static void handleButton() {
     if (pressed == observed || now - changed_ms < 30) return;
     pressed = observed;
     if (!pressed) return;
-    if (g_paused || g_fsm.finished()) startRun();
+#if DEBUG_CMDS
+    if (g_manual) {
+        stopRun();
+        return;
+    }
+#endif
+    if (g_test_channel < 4) stopRun();
+    else if (g_paused || g_fsm.finished()) startRun();
     else stopRun();
 }
 
 /* ---------------- 遥测（10 Hz） ---------------- */
 static void telemetry(const LineInfo& li, float dL, float dR) {
+    const char* state = g_test_channel < 4 ? "TEST" :
+        (g_paused ? "STOP" : g_fsm.stateName());
+#if DEBUG_CMDS
+    if (g_manual) state = "MANUAL";
+#endif
     Serial.printf("%lu,%s,%.1f,%d,%d,%u,%.0f,%.0f,%d,%d",
-                  (unsigned long)millis(), g_paused ? "STOP" : g_fsm.stateName(), li.pos_mm,
+                  (unsigned long)millis(), state, li.pos_mm,
                   li.lost ? 1 : 0, li.all_black ? 1 : 0, (unsigned)li.active,
                   dL, dR, g_motor.lastLeft(), g_motor.lastRight());
     const uint16_t* raw = g_gray.raw();
@@ -313,12 +351,13 @@ void setup() {
     g_fsm.begin();
     applyParams();
 
-    Serial.println("# silk-car stopped. calw / calb / start / stop / get");
-    if (g_gray.calibrated()) {
+    Serial.println("# silk-car stopped. start / stop / get; optional calw / calb / save");
+    if (g_gray.loadedFromNvs()) {
         Serial.printf("# calibration loaded from NVS, white=0x%02X black=0x%02X\n",
                       g_gray.whiteMask(), g_gray.blackMask());
     } else {
-        Serial.println("# no calibration yet: calw then calb");
+        Serial.printf("# default gray mapping: black=%d white=%d\n",
+                      GRAY_BLACK_LEVEL, 1 - GRAY_BLACK_LEVEL);
     }
     if (MOTOR_TRIM_L != 1.0f || MOTOR_TRIM_R != 1.0f) {
         Serial.printf("# trim active L=%.3f R=%.3f\n", MOTOR_TRIM_L, MOTOR_TRIM_R);
@@ -371,6 +410,13 @@ void loop() {
 
     if (hand) {
         /* 手动模式已在 manualDrive() 里发出，这一拍不覆盖 */
+    } else if (g_test_channel < 4) {
+        if ((int32_t)(millis() - g_test_until_ms) >= 0) {
+            stopRun();
+            Serial.println("# test done");
+        } else {
+            g_motor.setWheel(g_test_channel, g_test_pwm);
+        }
     } else if (g_paused || g_fsm.finished()) {
         g_motor.brake();
     } else {

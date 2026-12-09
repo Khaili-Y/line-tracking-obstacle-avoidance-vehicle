@@ -30,9 +30,11 @@ private:
 
     uint16_t raw_[GRAY_N] = {0};
     float norm_[GRAY_N] = {0};
-    uint8_t white_ = 0;
-    uint8_t black_ = 0;
-    bool white_valid_ = false;
-    bool cal_valid_ = false;
+    // 数字电平已在实车确认，无需每次上电重新做黑白标定。
+    // 手动 calw 会暂时使映射无效，直到 calb 完成有效的新标定。
+    uint8_t white_ = GRAY_BLACK_LEVEL ? 0 : (1u << GRAY_N) - 1;
+    uint8_t black_ = GRAY_BLACK_LEVEL ? (1u << GRAY_N) - 1 : 0;
+    bool white_valid_ = true;
+    bool cal_valid_ = true;
     bool loaded_nvs_ = false;
 };

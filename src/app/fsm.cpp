@@ -39,19 +39,46 @@ const char* Fsm::stateName() const {
 void Fsm::resetStripe() {
     sweep_ms_ = 0.0f;
     sweep_mask_ = 0;
+    stripe_wide_cnt_ = 0;
+    stripe_split_seen_ = false;
     black_cnt_ = 0;
 }
 
-bool Fsm::stripeDetected(const LineInfo& line, float dtms, uint8_t min_active) {
-    if (line.lost || line.active < min_active) {
+bool Fsm::stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active) {
+    if (line.lost || line.active == 0) {
         resetStripe();
         return false;
     }
+
+    // 以默认速度折算观测时间；低速过同一条斜线需要更长的窗口。
     if (sweep_ms_ >= STRIPE_SWEEP_MS) resetStripe();
-    sweep_ms_ += dtms;
+    const float sweep_scale = clampf(trk_.baseSpeed() / V_BASE_DEFAULT, 0.1f, 1.0f);
+
+    if (entry_active > 1) {
+        const bool confirmed = stripe_wide_cnt_ >= ALLBLACK_HOLD && stripe_split_seen_;
+        if (!confirmed && line.active < entry_active) {
+            resetStripe();
+            return false;
+        }
+
+        if (line.active >= entry_active) {
+            if (stripe_wide_cnt_ < ALLBLACK_HOLD) ++stripe_wide_cnt_;
+
+            // 主线与斜横线在交点两侧形成分离的黑区；普通单条弯线仍是连续黑区。
+            const uint8_t groups = line.black_mask & ~(line.black_mask << 1);
+            if (__builtin_popcount(groups) >= 2) stripe_split_seen_ = true;
+        }
+    }
+
+    // 确认横线特征后，允许中间只有 1–3 路压黑，继续保留此前的扫线记录。
+    sweep_ms_ += dtms * sweep_scale;
     sweep_mask_ |= line.black_mask;
-    const bool stripe = line.all_black || __builtin_popcount(sweep_mask_) >= FINISH_BLACK_N;
-    black_cnt_ = stripe ? black_cnt_ + 1 : 0;
+    const bool sweep_confirmed = entry_active == 1 ||
+        (stripe_wide_cnt_ >= ALLBLACK_HOLD && stripe_split_seen_);
+    const bool stripe = line.all_black ||
+        (sweep_confirmed && __builtin_popcount(sweep_mask_) >= FINISH_BLACK_N);
+    if (!stripe) black_cnt_ = 0;
+    else if (black_cnt_ < ALLBLACK_HOLD) ++black_cnt_;
     return black_cnt_ >= ALLBLACK_HOLD;
 }
 
@@ -155,7 +182,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
         run_ms_ += dtms;
         if (!line.lost) last_pos_ = line.pos_mm;
 
-        // 普通窄线不参与终点扫线，减少急弯被误判为终点。
+        // 四路只作为横线候选的入口；确认后保留斜扫中段的窄黑区记录。
         if (stripeDetected(line, dtms, 4)) {
             st_ = ST_FINISH;
             return { 0, 0 };

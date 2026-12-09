@@ -17,7 +17,7 @@ void Gray8::begin() {
     pinMode(PIN_GRAY_ADDR_BOARD_AD1, OUTPUT);
     pinMode(PIN_GRAY_ADDR_BOARD_AD2, OUTPUT);
     pinMode(PIN_GRAY_OUT, INPUT);
-    loadCal();          // 上电即恢复上次存下的标定，没有就保持未标定状态
+    loadCal();          // 有有效 NVS 时恢复；没有则继续使用黑1白0的默认映射。
 }
 
 void Gray8::scan() {

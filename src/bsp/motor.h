@@ -7,6 +7,7 @@ class Motor {
 public:
     void begin();
     void set(int16_t left, int16_t right);
+    void setWheel(uint8_t channel, int16_t pwm);
     void brake();
 
     /* 四路独立输出，绕过左右绑定、trim 和斜率，直接用 A/B/C/D 原始千分比发一帧。
@@ -33,5 +34,6 @@ private:
     float    trim_r_ = MOTOR_TRIM_R;
     uint32_t frames_ = 0;
     uint32_t last_frame_ms_ = 0;
-    bool     last_frame_moving_ = false;
+    bool last_frame_moving_ = false;
+    uint8_t output_mask_ = 0x0f;
 };

@@ -49,23 +49,27 @@ void Motor::sendFrame(bool force) {
     // 留给驱动板的是 ±1.0 的比例，和 MOTOR_MAX_PWM 的千分比是线性对应关系。
     const float left  = cur_l_ / 1000.0f;
     const float right = cur_r_ / 1000.0f;
+    const float a = (output_mask_ & 0x01) ? left * MOTOR_DIR_A : 0.0f;
+    const float b = (output_mask_ & 0x02) ? right * MOTOR_DIR_B : 0.0f;
+    const float c = (output_mask_ & 0x04) ? left * MOTOR_DIR_C : 0.0f;
+    const float d = (output_mask_ & 0x08) ? right * MOTOR_DIR_D : 0.0f;
     Serial2.printf("$Car_Pwm:%.3f,%.3f,%.3f,%.3f!",
-                   left * MOTOR_DIR_A, right * MOTOR_DIR_B,
-                   left * MOTOR_DIR_C, right * MOTOR_DIR_D);
+                   a, b, c, d);
     last_frame_ms_ = now;
-    last_frame_moving_ = cur_l_ != 0 || cur_r_ != 0;
+    last_frame_moving_ = a != 0 || b != 0 || c != 0 || d != 0;
     ++frames_;
 }
 
 void Motor::set(int16_t left, int16_t right) {
+    output_mask_ = 0x0f;
     if (left == 0 && right == 0) {
         brake();
         return;
     }
 
-    applySumLimit(left, right);
     left  = trimSide(left,  trim_l_);
     right = trimSide(right, trim_r_);
+    applySumLimit(left, right);
 
     cur_l_ = slew(cur_l_, left);
     cur_r_ = slew(cur_r_, right);
@@ -89,7 +93,19 @@ void Motor::sendRaw4(int16_t a, int16_t b, int16_t c, int16_t d) {
     ++frames_;
 }
 
+void Motor::setWheel(uint8_t channel, int16_t pwm) {
+    if (channel >= 4 || pwm == 0) {
+        brake();
+        return;
+    }
+    output_mask_ = 1u << channel;
+    cur_l_ = slew(cur_l_, channel % 2 == 0 ? pwm : 0);
+    cur_r_ = slew(cur_r_, channel % 2 == 1 ? pwm : 0);
+    sendFrame(false);
+}
+
 void Motor::brake() {
     cur_l_ = cur_r_ = 0;
+    output_mask_ = 0x0f;
     sendFrame(last_frame_moving_);
 }
