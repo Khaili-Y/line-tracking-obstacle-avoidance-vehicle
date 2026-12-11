@@ -66,9 +66,10 @@ static void testSharpTurnDifferential() {
 
     const auto sharp_right = stableTurn(35.0f);
     const auto sharp_left = stableTurn(-35.0f);
-    assert(sharp_right.left >= 1.35f * cruise && sharp_right.right < 0 && sharp_right.right >= -0.61f * cruise &&
-           sharp_right.left + sharp_right.right >= 0.68f * cruise
-           && "sustained edge error must keep the larger turning differential");
+    assert(sharp_right.left >= cruise && sharp_right.left <= 385 &&
+           sharp_right.right < 0 && sharp_right.right >= -0.61f * cruise &&
+           sharp_right.left + sharp_right.right >= 0.32f * cruise
+           && "sustained edge error must keep the outside wheel capped and the mean positive");
     assert(sharp_right.left == sharp_left.right && sharp_right.right == sharp_left.left);
 }
 
@@ -85,8 +86,8 @@ static void assertBothOutsideWheelsDrive(bool turn_right) {
 }
 
 static void testTurnTransition() {
-    const auto start = stableTurn(17.0f);
-    const auto coast = stableTurn(18.5f);
+    const auto start = stableTurn(15.0f);
+    const auto coast = stableTurn(17.0f);
     const auto reverse = stableTurn(20.0f);
     const auto tight = stableTurn(35.0f);
     assert(start.right > 0 && coast.right == 0 && reverse.right < 0 && tight.right < reverse.right);
@@ -129,7 +130,7 @@ static void testTransientSteer() {
     constexpr float dt = CTRL_PERIOD_US / 1e6f;
     auto steady = makeTracker();
     Tracker::Cmd settled{};
-    for (int i = 0; i < 20; ++i) settled = steady.step(10.0f, 0.0f, 1.0f, dt, true);
+    for (int i = 0; i < 20; ++i) settled = steady.step(5.0f, 0.0f, 1.0f, dt, true);
     const int settled_difference = settled.left - settled.right;
     assert(settled_difference > 0);
 
@@ -142,8 +143,16 @@ static void testTransientSteer() {
     }
 
     steady.reset();
-    const auto first = steady.step(10.0f, 0.0f, 1.0f, dt, true);
+    const auto first = steady.step(5.0f, 0.0f, 1.0f, dt, true);
     assert(first.left - first.right < settled_difference && "reset must clear the bend confirmation");
+
+    auto crossover = makeTracker();
+    crossover.setGains(KP_DEFAULT, 0.0f);  // Isolate the transient steering gate from the derivative.
+    Tracker::Cmd before{};
+    for (int i = 0; i < 20; ++i) before = crossover.step(10.0f, 0.0f, 1.0f, dt, true);
+    const auto after = crossover.step(-10.0f, 0.0f, 1.0f, dt, true);
+    assert(after.left == before.right && after.right == before.left
+           && "an S-bend sign change at 10 mm must get the full steering command immediately");
 }
 
 static void testDerivativeDampsReturnAndMotorMapsDeadzone() {
@@ -183,9 +192,10 @@ static void testDerivativeDampsReturnAndMotorMapsDeadzone() {
 
     const auto sharp = stableTurn(35.0f);
     for (int i = 0; i < 100; ++i) motor.set(sharp.left, sharp.right, true);
-    assert(motor.lastLeft() > 0 && motor.lastRight() < 0 &&
-           motor.lastLeft() + motor.lastRight() >= 0.50f * stableTurn(0.0f).left
-           && "the mapped sharp turn must retain forward mean PWM");
+    assert(motor.lastLeft() >= 360 && motor.lastLeft() <= 385 &&
+           motor.lastRight() >= -290 && motor.lastRight() <= -250 &&
+           motor.lastLeft() + motor.lastRight() >= 80 && motor.lastLeft() + motor.lastRight() <= 130
+           && "the mapped sharp turn must retain a modest positive mean PWM");
 }
 
 static void testTrackingSlewAndUartReversal() {
@@ -294,6 +304,15 @@ static void testEdgeLineRecovery() {
         const auto cmd = feed(white, 100);
         assert(cmd.left == direction * SEARCH_STEER && cmd.right == -cmd.left);
         assert(fsm.state() == Fsm::ST_LOST);
+
+        const auto sweep = feed(white, 100);
+        const int outside = direction > 0 ? sweep.left : sweep.right;
+        const int inside = direction > 0 ? sweep.right : sweep.left;
+        Motor search_motor;
+        search_motor.begin();
+        for (int i = 0; i < 30; ++i) search_motor.set(outside, inside, true);
+        assert(search_motor.lastLeft() >= 340 && search_motor.lastRight() <= -260
+               && "search must sustain drive on both sides after deadzone mapping");
 
         feed(analyzeMask(0x18), 2 * tick_ms);
         assert(fsm.state() == Fsm::ST_LOST && "a distant reacquisition must be confirmed");

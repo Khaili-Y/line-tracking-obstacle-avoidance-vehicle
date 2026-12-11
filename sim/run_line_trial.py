@@ -77,6 +77,7 @@ def main():
     parser.add_argument("--shallow", action="store_true", help="Include shallow bends and shallow S bends")
     parser.add_argument("--pd", nargs=2, metavar=("KP", "KD"),
                         help="Override the current firmware's simulated gains")
+    parser.add_argument("--steady", action="store_true", help="Print and export steady UART PWM at six offsets")
     parser.add_argument("--check", action="store_true", help="Require selected current default-speed runs to pass")
     args = parser.parse_args()
     courses = COURSES.copy()
@@ -89,11 +90,16 @@ def main():
         sources["baseline"] = args.baseline_src.resolve()
 
     data = {"labels": courses, "speeds": SPEEDS, "gains": GAINS, "paths": {}, "runs": {}}
+    steady_rows = []
     with tempfile.TemporaryDirectory(prefix="line-trial-") as build:
         for version, source in sources.items():
             binary = Path(build) / (f"{version}.exe" if os.name == "nt" else version)
             compile_trial(source, binary)
             pd = args.pd if args.pd and version == "current" else ()
+            if args.steady:
+                output = subprocess.check_output([binary, "--steady", *pd], text=True)
+                print(f"{version} steady PWM (per mille)\n{output.rstrip()}")
+                steady_rows.extend({"version": version, **row} for row in csv.DictReader(output.splitlines()))
             version_runs = data["runs"][version] = {}
             for course in courses:
                 for speed in SPEEDS:
@@ -120,6 +126,11 @@ def main():
                     raise SystemExit(f"Current default-speed trial failed: {failures}")
 
     args.output.mkdir(parents=True, exist_ok=True)
+    if steady_rows:
+        with (args.output / "稳态PWM.csv").open("w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.DictWriter(file, steady_rows[0].keys())
+            writer.writeheader()
+            writer.writerows(steady_rows)
     with (args.output / "结果.csv").open("w", newline="", encoding="utf-8-sig") as file:
         writer = csv.DictWriter(file, ("version", "course", "requested_base", "right_gain", *METRICS))
         writer.writeheader()

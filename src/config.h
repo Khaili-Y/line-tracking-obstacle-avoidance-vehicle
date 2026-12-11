@@ -104,7 +104,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define AVOID_BASE_V_MAX (USE_ULTRASONIC ? US_CRUISE_MAX : 0.12f)
 
 // 丢线搜索基准与转向差速，保证在四驱地面阻力下能转得动。
-#define V_SEARCH (100.0f / MOTOR_MAX_PWM)
+#define V_SEARCH ((LINE_FOLLOW_ONLY ? 75.0f : 100.0f) / MOTOR_MAX_PWM)
 #define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.060f : (USE_ULTRASONIC ? 0.012f : 0.025f))
 #define RACE_D_FILTER_SEC 0.025f
 #define STEER_MAX 100
@@ -138,7 +138,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define AVOID_TIMEOUT_MS 5500
 #define AVOID_COOLDOWN_MS 450
 #define AVOID_RECOVER_CONFIRM_FRAMES 12  // 以 5 ms 控制周期连续确认约 60 ms
-#define SEARCH_STEER 250
+#define SEARCH_STEER (LINE_FOLLOW_ONLY ? 275 : 250)
 
 // 比赛模式在启动命令后等两秒；纯循迹要求五路，超声版要求七路持续压黑两秒。
 #define ARM_WAIT_MS 2000

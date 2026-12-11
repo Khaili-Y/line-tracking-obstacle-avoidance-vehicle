@@ -233,6 +233,33 @@ struct Drive {
     }
 };
 
+void printSteadyPwm(float kp, float kd) {
+    std::puts("error_mm,outside_pwm,inside_pwm,diff_pwm,mean_pwm");
+    for (const int error_mm : {10, 15, 20, 25, 30, 35}) {
+        mock_us = 0;
+        Tracker tracker;
+        tracker.setGains(kp, kd);
+        tracker.setBaseSpeed(V_BASE_DEFAULT);
+        Motor motor;
+        motor.begin();
+        Drive drive;
+        for (int i = 0; i < 200; ++i) {
+            mock_us += CTRL_PERIOD_US;
+            const auto cmd = tracker.step(error_mm, 0.0f, 1.0f, dt, true);
+#if defined(LINE_FOLLOW_MOTOR_START_PWM)
+            motor.set(cmd.left, cmd.right, true);
+#else
+            motor.set(cmd.left, cmd.right);
+#endif
+            drive.acceptSerialFrame();
+        }
+        const int outside = std::lround(drive.left * 1000.0);
+        const int inside = std::lround(drive.right * 1000.0);
+        std::printf("%d,%d,%d,%d,%.1f\n", error_mm, outside, inside,
+                    std::abs(outside - inside), (outside + inside) * 0.5);
+    }
+}
+
 void run(const Path& path, double cruise, double rightGain, float kp, float kd, bool shadow) {
     // The starting gray bar is centered on the start stripe and parallel to it.
     double heading = std::atan2(path.startNormal.y, path.startNormal.x);
@@ -321,11 +348,18 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd, 
 }
 
 int main(int argc, char** argv) {
-    if (argc != 4 && argc != 6) {
-        std::fprintf(stderr, "usage: line_trial course cruise right-wheel-speed-gain [kp kd]\n");
+    const bool steady = argc >= 2 && std::string(argv[1]) == "--steady";
+    if (steady ? (argc != 2 && argc != 4) : (argc != 4 && argc != 6)) {
+        std::fprintf(stderr, "usage: line_trial course cruise right-wheel-speed-gain [kp kd]\n"
+                             "       line_trial --steady [kp kd]\n");
         return 2;
     }
     try {
+        if (steady) {
+            printSteadyPwm(argc == 4 ? std::stof(argv[2]) : KP_DEFAULT,
+                           argc == 4 ? std::stof(argv[3]) : KD_DEFAULT);
+            return 0;
+        }
         const float kp = argc == 6 ? std::stof(argv[4]) : KP_DEFAULT;
         const float kd = argc == 6 ? std::stof(argv[5]) : KD_DEFAULT;
         const std::string course = argv[1];

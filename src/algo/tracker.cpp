@@ -21,12 +21,15 @@ constexpr float LINE_FOLLOW_EDGE_FILTER_S = 0.015f;
 constexpr float LINE_FOLLOW_D_FILTER_S = 0.025f;
 constexpr float LINE_FOLLOW_D_LIMIT = 32.0f;
 constexpr float LINE_FOLLOW_COAST_DEMAND = 0.53f;
-constexpr float LINE_FOLLOW_REVERSE_ENTER = 0.56f;
-constexpr float LINE_FOLLOW_REVERSE_EXIT = 0.50f;
+constexpr float LINE_FOLLOW_TIGHT_COAST_DEMAND = 0.44f;
+constexpr float LINE_FOLLOW_REVERSE_ENTER = 0.46f;
+constexpr float LINE_FOLLOW_REVERSE_EXIT = 0.40f;
+constexpr float LINE_FOLLOW_REVERSE_START_MM = 15.0f;
 constexpr float LINE_FOLLOW_REVERSE_CONFIRM_S = 0.015f;
 constexpr float LINE_FOLLOW_TIGHT_START_MM = 15.0f;
 constexpr float LINE_FOLLOW_TIGHT_FULL_MM = 30.0f;
 constexpr float LINE_FOLLOW_INNER_REVERSE_MAX = 0.60f;
+constexpr float LINE_FOLLOW_OUTSIDE_CAP = 385.0f;
 #endif
 
 void Tracker::reset() {
@@ -83,38 +86,46 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
         const float position_boost = 0.48f * edge + 0.10f * tight * tight;
         const float turn = clampf(pd / STEER_MAX + copysignf(position_boost, measured), -turn_limit, turn_limit);
         const float settled = same_side_s_ / LINE_FOLLOW_CONFIRM_S;
-        const float transient = (1.0f - settled) * (1.0f - edge);
+        // 小偏差仍确认方向。S 弯换向后探头一旦检测到大偏差，立即使用完整差速。
+        const float transient = fabsf(e) < 10.0f ? (1.0f - settled) : 0.0f;
         const float demand = fmaxf(fabsf(turn) - LINE_FOLLOW_STEER_DEADBAND, 0.0f) *
                              (1.0f - LINE_FOLLOW_TRANSIENT_STEER_REDUCTION * transient);
         const float steer = demand + LINE_FOLLOW_STEER_DEADBAND;
-        const float forward_drop = clampf(demand / (LINE_FOLLOW_COAST_DEMAND - LINE_FOLLOW_STEER_DEADBAND),
+        const float bend = clampf((position - 10.0f) / 6.0f, 0.0f, 1.0f);
+        const float coast_demand = LINE_FOLLOW_COAST_DEMAND -
+                                   (LINE_FOLLOW_COAST_DEMAND - LINE_FOLLOW_TIGHT_COAST_DEMAND) * bend;
+        const float forward_drop = clampf(demand / (coast_demand - LINE_FOLLOW_STEER_DEADBAND),
                                           0.0f, 1.0f);
         // 靠近中心沿用原来的减速斜率，在进入内轮零档前平滑收敛。
         const float gentle = forward_drop + 0.30f * forward_drop * (1.0f - forward_drop);
-        if (!same_side || measured * turn <= 0.0f || steer < LINE_FOLLOW_REVERSE_EXIT || position < 17.0f) {
+        if (!same_side || measured * turn <= 0.0f || steer < LINE_FOLLOW_REVERSE_EXIT ||
+            position < LINE_FOLLOW_REVERSE_START_MM - 1.0f) {
             reverse_confirm_s_ = 0.0f;
             inner_reversing_ = false;
         }
         if (!inner_reversing_) {
-            if (measured * turn > 0.0f && steer >= LINE_FOLLOW_REVERSE_ENTER && position >= 18.0f) {
+            if (measured * turn > 0.0f && steer >= LINE_FOLLOW_REVERSE_ENTER &&
+                position >= LINE_FOLLOW_REVERSE_START_MM) {
                 reverse_confirm_s_ += dt;
-                inner_reversing_ = position >= 25.0f || reverse_confirm_s_ >= LINE_FOLLOW_REVERSE_CONFIRM_S;
+                const bool sharp_entry = position >= 25.0f || (!same_side && position >= 18.0f);
+                inner_reversing_ = sharp_entry || reverse_confirm_s_ >= LINE_FOLLOW_REVERSE_CONFIRM_S;
             } else {
                 reverse_confirm_s_ = 0.0f;
             }
         }
         const float reverse = inner_reversing_
-            ? clampf((steer - LINE_FOLLOW_COAST_DEMAND) / 0.55f, 0.0f, 1.0f) : 0.0f;
-        const float tight_drive = 0.15f * tight * steer / turn_limit;
+            ? clampf((steer - coast_demand) / 0.60f, 0.0f, 1.0f) : 0.0f;
 
-        // 大偏差时用外轮增加推进，同时提高内轮反转的可用转矩。
-        const int16_t outside = clamp_i16(lroundf(drive * (1.0f + 0.12f * gentle + tight_drive + 0.12f * reverse)),
-                                           0, MOTOR_MAX_PWM);
+        // 急弯用内轮收紧差速，外轮只保留缓弯分配并逐步限速。
+        const float outside_request = drive * (1.0f + 0.12f * gentle);
+        const float cap_blend = clampf((position - 10.0f) / (LINE_FOLLOW_TIGHT_START_MM - 10.0f), 0.0f, 1.0f);
+        const float outside = outside_request - cap_blend * fmaxf(outside_request - LINE_FOLLOW_OUTSIDE_CAP, 0.0f);
+        const int16_t outside_pwm = clamp_i16(lroundf(outside), 0, MOTOR_MAX_PWM);
         const float inside_ratio = 1.0f - gentle - LINE_FOLLOW_INNER_REVERSE_MAX * reverse;
         const float inside = fabsf(inside_ratio) <= 0.025f ? 0.0f : drive * inside_ratio;
-        const int16_t min_inside = static_cast<int16_t>(lroundf((0.50f + 0.18f * tight) * drive)) - outside;
+        const int16_t min_inside = static_cast<int16_t>(lroundf((0.50f - 0.18f * tight) * drive)) - outside_pwm;
         const int16_t limited_inside = clamp_i16(lroundf(inside), min_inside, MOTOR_MAX_PWM);
-        return turn >= 0.0f ? Cmd{outside, limited_inside} : Cmd{limited_inside, outside};
+        return turn >= 0.0f ? Cmd{outside_pwm, limited_inside} : Cmd{limited_inside, outside_pwm};
     }
 #endif
     if (race_pace) {
