@@ -38,7 +38,8 @@ private:
     bool stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active);
     void resetStripe();
     Cmd updateStart(const LineInfo& line, float dt);
-    Cmd trackLine(float pos_mm, float dt);
+    Cmd trackLine(float pos_mm, float dt, float speed_scale = 1.0f);
+    bool acceptTrackPosition(const LineInfo& line, float& pos_mm);
     Cmd avoidanceSteer(const LineInfo& line, float dt);
     Cmd raceRecoverTurn();
     Cmd searchSteer(float dir, float v);
@@ -64,6 +65,9 @@ private:
     float lost_search_ms_= 0.0f;
     float avoid_cd_ms_   = 0.0f;
     float last_pos_      = 0.0f;
+    float uncertain_ms_  = 0.0f;
+    float pending_pos_   = 0.0f;
+    uint8_t pending_pos_frames_ = 0;
 
     uint8_t black_cnt_ = 0;
     uint8_t obst_cnt_  = 0;     /* 红外连续命中计数，滤掉赛段标识/计时门的闪断误触发 */

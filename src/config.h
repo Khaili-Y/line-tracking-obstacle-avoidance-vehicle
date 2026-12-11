@@ -50,7 +50,7 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #define PIN_MOTOR_TX 16
 #define PIN_MOTOR_RX 17
 #define MOTOR_UART_BAUD 115200
-#define MOTOR_FRAME_MS 20
+#define MOTOR_FRAME_MS (LINE_FOLLOW_ONLY ? 10 : 20)
 
 // A 左前、B 右前、C 左后、D 右后。A/C/D 用负方向补偿；B 的方向待试转确认。
 #define MOTOR_DIR_A -1
@@ -74,7 +74,11 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 
 // 两种固件都使用驱动板的完整千分比范围。
 #define MOTOR_MAX_PWM 1000
+#define LINE_FOLLOW_MOTOR_START_PWM 210   // 千分比，地面实车起转阈值待测
+#define LINE_FOLLOW_MOTOR_MAP_END_PWM 295 // ≥ 此值保持原目标 PWM
 #define MOTOR_SLEW 6
+#define LINE_FOLLOW_TURN_SLEW 24       // 急弯与反转段每 5 ms 的逻辑 PWM 步进
+#define LINE_FOLLOW_FAST_TURN_DIFF 120 // 激活外轮快速步进的左右逻辑 PWM 差
 #define RACE_DECEL_STEP 32  // 每 5 ms 最多收回 3.2 个百分点。
 
 /* 总占空比软限流（T26）。四台 N20 堵转合计约 2.7A，而驱动板能否承载未实测。
@@ -94,14 +98,14 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define CTRL_PERIOD_US 5000
 #define US_CRUISE_MAX 0.28f
 #define V_BASE_DEFAULT (USE_ULTRASONIC ? US_CRUISE_MAX : (LINE_FOLLOW_ONLY ? 0.34f : 0.70f))
-#define KP_DEFAULT (LINE_FOLLOW_ONLY ? 2.1f : (USE_ULTRASONIC ? 3.0f : 5.0f))
+#define KP_DEFAULT (LINE_FOLLOW_ONLY ? 1.55f : (USE_ULTRASONIC ? 3.0f : 5.0f))
 #define CURVE_REF_MM 10.0f
 #define V_AVOID (USE_ULTRASONIC ? 0.23f : 0.103f)  // 超声试车档需在地面复核能否持续移动。
 #define AVOID_BASE_V_MAX (USE_ULTRASONIC ? US_CRUISE_MAX : 0.12f)
 
 // 丢线搜索基准与转向差速，保证在四驱地面阻力下能转得动。
 #define V_SEARCH (100.0f / MOTOR_MAX_PWM)
-#define KD_DEFAULT (LINE_FOLLOW_PROFILE ? 0.012f : 0.025f)
+#define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.060f : (USE_ULTRASONIC ? 0.012f : 0.025f))
 #define RACE_D_FILTER_SEC 0.025f
 #define STEER_MAX 100
 #define CURVE_DERATE 0.35f
@@ -110,7 +114,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 
 // 循迹分级转向：缓弯外侧略快、内侧慢转；急弯外侧正转、内侧反转。
 #define TURN_DEADBAND_DEMAND    0.05f  // demand = |u|/STEER_MAX；约 ±1 mm 内直行
-#define TURN_SHARP_DEMAND       0.55f  // 急弯过渡起点；纯循迹稳态偏差约 26.2 mm
+#define TURN_SHARP_DEMAND       0.55f  // 比赛版及超声版的急弯过渡起点
 #define GENTLE_OUTSIDE_RATIO    1.15f  // 缓弯外侧最大增速倍数
 #define GENTLE_INSIDE_MIN       0.20f  // 缓弯末端内侧保留比例（慢速正转）
 #define SHARP_OUTSIDE_MIN_RATIO 1.15f  // 急弯起始外侧正转倍数

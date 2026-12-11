@@ -4,6 +4,11 @@
 namespace {
 constexpr float LINE_FOLLOW_LOST_EDGE_MM = 25.0f;
 constexpr float LINE_FOLLOW_LOST_PIVOT_MS = 180.0f;
+constexpr float LINE_FOLLOW_UNCERTAIN_SLOW_MS = 80.0f;
+constexpr float LINE_FOLLOW_UNCERTAIN_STOP_MS = 220.0f;
+constexpr float LINE_FOLLOW_WIDE_GRACE_MS = 450.0f;
+constexpr float LINE_FOLLOW_WIDE_SPEED_SCALE = 0.82f;
+constexpr uint8_t LINE_FOLLOW_JUMP_CONFIRM_FRAMES = 3;
 }
 
 void Fsm::begin() {
@@ -15,6 +20,8 @@ void Fsm::begin() {
     st_ = ST_ARM;
     race_center_ms_ = 0.0f;
     finish_arm_narrow_ms_ = 0.0f;
+    uncertain_ms_ = 0.0f;
+    pending_pos_frames_ = 0;
 }
 
 void Fsm::reset() {
@@ -148,11 +155,32 @@ Fsm::Cmd Fsm::updateStart(const LineInfo& line, float dt) {
     return cmd;
 }
 
-Fsm::Cmd Fsm::trackLine(float pos_mm, float dt) {
+Fsm::Cmd Fsm::trackLine(float pos_mm, float dt, float speed_scale) {
     const float base = trk_.baseSpeed();
     const bool waiting_for_straight = !LINE_FOLLOW_PROFILE && race_center_ms_ < RACE_ACCEL_CENTER_MS;
     const float scale = waiting_for_straight && base > START_V_MAX ? START_V_MAX / base : 1.0f;
-    return trk_.step(pos_mm, 0.0f, scale, dt, true);
+    return trk_.step(pos_mm, 0.0f, scale * speed_scale, dt, true);
+}
+
+bool Fsm::acceptTrackPosition(const LineInfo& line, float& pos_mm) {
+    if (!lineTrackingPosition(line, last_pos_, GRAY_PITCH_MM, GRAY_REVERSED != 0, pos_mm)) {
+        pending_pos_frames_ = 0;
+        return false;
+    }
+    if (fabsf(pos_mm - last_pos_) <= 1.5f * GRAY_PITCH_MM) {
+        pending_pos_frames_ = 0;
+        return true;
+    }
+
+    // 远处的孤立跳变需要连续确认，避免阴影把线位瞬间拉到另一侧。
+    if (pending_pos_frames_ == 0 || fabsf(pos_mm - pending_pos_) > 0.5f * GRAY_PITCH_MM) {
+        pending_pos_ = pos_mm;
+        pending_pos_frames_ = 1;
+        return false;
+    }
+    if (++pending_pos_frames_ < LINE_FOLLOW_JUMP_CONFIRM_FRAMES) return false;
+    pending_pos_frames_ = 0;
+    return true;
 }
 
 Fsm::Cmd Fsm::avoidanceSteer(const LineInfo& line, float dt) {
@@ -242,7 +270,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
     /* ---------------- 正常循迹 ---------------- */
     case ST_TRACK: {
         run_ms_ += dtms;
-        if (line.narrow || (LINE_FOLLOW_PROFILE && !line.lost)) last_pos_ = line.pos_mm;
+        if (!LINE_FOLLOW_ONLY && (line.narrow || (LINE_FOLLOW_PROFILE && !line.lost))) last_pos_ = line.pos_mm;
 
         // 刚出起点时可能扫到分离黑区。先跑过起步段，再在连续窄线上开放终点判断。
         if (LINE_FOLLOW_PROFILE && finish_arm_narrow_ms_ < LINE_FOLLOW_FINISH_NARROW_MS) {
@@ -257,6 +285,24 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             return { 0, 0 };
         }
 
+        float track_pos = line.pos_mm;
+        if (LINE_FOLLOW_ONLY) {
+            const bool accepted = acceptTrackPosition(line, track_pos);
+            if (!line.lost && !accepted) {
+                lost_ms_ = 0.0f;
+                uncertain_ms_ += dtms;
+                if (lineIsSlightlyWide(line, last_pos_, GRAY_PITCH_MM)) {
+                    if (uncertain_ms_ >= LINE_FOLLOW_WIDE_GRACE_MS) return {0, 0};
+                    return trackLine(last_pos_, dt, LINE_FOLLOW_WIDE_SPEED_SCALE);
+                }
+                if (uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_STOP_MS) return {0, 0};
+                const float scale = uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_SLOW_MS ? 0.75f : 1.0f;
+                return trackLine(last_pos_, dt, scale);
+            }
+            uncertain_ms_ = 0.0f;
+            if (accepted) last_pos_ = track_pos;
+        }
+
         /* 丢线确认 */
         if (line.lost) {
             lost_ms_ += dtms;
@@ -269,9 +315,6 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             if (!LINE_FOLLOW_PROFILE) {
                 if (last_pos_ != 0.0f) return raceRecoverTurn();
                 return trk_.straight(clampf(trk_.baseSpeed(), 0.0f, START_V_MAX));
-            }
-            if (LINE_FOLLOW_ONLY && fabsf(last_pos_) >= LINE_FOLLOW_LOST_EDGE_MM) {
-                return searchLostLine(last_pos_);
             }
             // 普通的短白缝沿用最后的线位，避免弯中插入直行指令。
             return trackLine(last_pos_, dt);
@@ -302,7 +345,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             return avoidanceSteer(line, dt);
         }
 
-        return trackLine(line.pos_mm, dt);
+        return trackLine(track_pos, dt);
     }
 
     /* ---------------- 避障中 ---------------- */
@@ -342,13 +385,14 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
         run_ms_ += dtms;
         lost_search_ms_ += dtms;
 
-        if (!line.lost) {
+        float track_pos = line.pos_mm;
+        if (LINE_FOLLOW_ONLY ? acceptTrackPosition(line, track_pos) : !line.lost) {
             st_ = ST_TRACK;
             lost_ms_ = 0.0f;
             lost_search_ms_ = 0.0f;
             trk_.reset();
-            last_pos_ = line.pos_mm;
-            return trackLine(line.pos_mm, dt);
+            last_pos_ = track_pos;
+            return trackLine(track_pos, dt);
         }
 
         const float giveup_ms = LINE_FOLLOW_PROFILE ? LINE_FOLLOW_LOST_GIVEUP_MS : LOST_GIVEUP_MS;

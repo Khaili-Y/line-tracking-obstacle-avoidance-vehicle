@@ -24,6 +24,15 @@ static int16_t trimSide(int16_t v, float k) {
     return (int16_t)lroundf(f);
 }
 
+static int16_t mapDeadzone(int16_t pwm) {
+    const int magnitude = pwm < 0 ? -pwm : pwm;
+    if (magnitude == 0 || magnitude >= LINE_FOLLOW_MOTOR_MAP_END_PWM) return pwm;
+    const int end = LINE_FOLLOW_MOTOR_MAP_END_PWM;
+    const int start = LINE_FOLLOW_MOTOR_START_PWM;
+    const int mapped = start + (magnitude * (end - start) + end / 2) / end;
+    return static_cast<int16_t>(pwm < 0 ? -mapped : mapped);
+}
+
 static int16_t slew(int16_t current, int16_t target) {
     target = clamp_i16(target, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
     // 入弯降速及急弯切入反转时快速响应，同向加速仍按原斜率避免猛冲。
@@ -33,10 +42,20 @@ static int16_t slew(int16_t current, int16_t target) {
     return current + clamp_i16(target - current, -step, step);
 }
 
+static int16_t slewTrack(int16_t current, int16_t target, int16_t sent, bool fast_turn) {
+    target = clamp_i16(target, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
+    // 等实际发出零 PWM 再切换方向，避免死区映射把正负起转指令直接相接。
+    if (current == 0 && sent * target < 0) return 0;
+    const bool fast = fast_turn || current < 0 || target < 0;
+    if (current * target < 0) target = 0;
+    if (!fast) return slew(current, target);
+    return current + clamp_i16(target - current, -LINE_FOLLOW_TURN_SLEW, LINE_FOLLOW_TURN_SLEW);
+}
+
 void Motor::begin() {
     // 只发不收：驱动板 TX 是 5V TTL，接进 ESP32 会倒灌。
     Serial2.begin(MOTOR_UART_BAUD, SERIAL_8N1, PIN_MOTOR_RX, PIN_MOTOR_TX);
-    cur_l_ = cur_r_ = 0;
+    cur_l_ = cur_r_ = pwm_l_ = pwm_r_ = 0;
     sendFrame(true);
 }
 
@@ -50,8 +69,8 @@ void Motor::sendFrame(bool force) {
     if (!force && now - last_frame_ms_ < MOTOR_FRAME_MS) return;
 
     // 留给驱动板的是 ±1.0 的比例，和 MOTOR_MAX_PWM 的千分比是线性对应关系。
-    const float left  = cur_l_ / 1000.0f;
-    const float right = cur_r_ / 1000.0f;
+    const float left  = pwm_l_ / 1000.0f;
+    const float right = pwm_r_ / 1000.0f;
     const float a = (output_mask_ & 0x01) ? left * MOTOR_DIR_A : 0.0f;
     const float b = (output_mask_ & 0x02) ? right * MOTOR_DIR_B : 0.0f;
     const float c = (output_mask_ & 0x04) ? left * MOTOR_DIR_C : 0.0f;
@@ -60,10 +79,12 @@ void Motor::sendFrame(bool force) {
                    a, b, c, d);
     last_frame_ms_ = now;
     last_frame_moving_ = a != 0 || b != 0 || c != 0 || d != 0;
+    sent_l_ = pwm_l_;
+    sent_r_ = pwm_r_;
     ++frames_;
 }
 
-void Motor::set(int16_t left, int16_t right) {
+void Motor::set(int16_t left, int16_t right, bool compensate_deadzone) {
     output_mask_ = 0x0f;
     if (left == 0 && right == 0) {
         brake();
@@ -73,9 +94,17 @@ void Motor::set(int16_t left, int16_t right) {
     left  = trimSide(left,  trim_l_);
     right = trimSide(right, trim_r_);
     applySumLimit(left, right);
-
-    cur_l_ = slew(cur_l_, left);
-    cur_r_ = slew(cur_r_, right);
+    if (compensate_deadzone) {
+        const bool fast_turn = abs(left - right) >= LINE_FOLLOW_FAST_TURN_DIFF;
+        cur_l_ = slewTrack(cur_l_, left, sent_l_, fast_turn);
+        cur_r_ = slewTrack(cur_r_, right, sent_r_, fast_turn);
+        pwm_l_ = mapDeadzone(cur_l_);
+        pwm_r_ = mapDeadzone(cur_r_);
+        applySumLimit(pwm_l_, pwm_r_);
+    } else {
+        pwm_l_ = cur_l_ = slew(cur_l_, left);
+        pwm_r_ = cur_r_ = slew(cur_r_, right);
+    }
     sendFrame(false);
 }
 
@@ -102,13 +131,13 @@ void Motor::setWheel(uint8_t channel, int16_t pwm) {
         return;
     }
     output_mask_ = 1u << channel;
-    cur_l_ = slew(cur_l_, channel % 2 == 0 ? pwm : 0);
-    cur_r_ = slew(cur_r_, channel % 2 == 1 ? pwm : 0);
+    pwm_l_ = cur_l_ = slew(cur_l_, channel % 2 == 0 ? pwm : 0);
+    pwm_r_ = cur_r_ = slew(cur_r_, channel % 2 == 1 ? pwm : 0);
     sendFrame(false);
 }
 
 void Motor::brake() {
-    cur_l_ = cur_r_ = 0;
+    cur_l_ = cur_r_ = pwm_l_ = pwm_r_ = 0;
     output_mask_ = 0x0f;
     sendFrame(last_frame_moving_);
 }

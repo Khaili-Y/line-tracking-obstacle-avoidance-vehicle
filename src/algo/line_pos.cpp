@@ -1,9 +1,10 @@
 #include "algo/line_pos.h"
 #include "config.h"
+#include <math.h>
 
 /* 重心法：
  *   20 mm 黑线在 10 mm 间距下一般覆盖 2~3 路，用黑度做权重取加权重心，
- *   比"找最黑那一路"分辨率高得多（相当于亚探头插值），直线段能到 ±2 mm。
+ *   数字采样的重心仍是离散值，外缘的单路和双路组合通常相差半个探头间距。
  */
 LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
     LineInfo r{};
@@ -75,4 +76,51 @@ LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
     }
     r.pos_mm = sum_wx / sum_w;
     return r;
+}
+
+bool lineTrackingPosition(const LineInfo& line, float prior_mm, float pitch_mm, bool reversed, float& pos_mm) {
+    if (line.lost || line.all_black) return false;
+    if (line.narrow) {
+        pos_mm = line.pos_mm;
+        return true;
+    }
+
+    float best_score = 3.0f * pitch_mm;
+    float next_score = best_score;
+    float best_pos = 0.0f;
+    uint8_t i = 0;
+    while (i < GRAY_N) {
+        if (!(line.black_mask & (1u << i))) {
+            ++i;
+            continue;
+        }
+        const uint8_t first = i;
+        while (i < GRAY_N && (line.black_mask & (1u << i))) ++i;
+        const uint8_t width = i - first;
+        if (width > 3) continue;
+
+        const float center = (first + i - GRAY_N) * 0.5f * pitch_mm;
+        const float position = reversed ? -center : center;
+        const float distance = fabsf(position - prior_mm);
+        if (distance > 1.25f * pitch_mm) continue;
+        const float score = distance - (width - 1) * 0.125f * pitch_mm;
+        if (score < best_score) {
+            next_score = best_score;
+            best_score = score;
+            best_pos = position;
+        } else if (score < next_score) {
+            next_score = score;
+        }
+    }
+
+    if (next_score - best_score < 0.20f * pitch_mm) return false;
+    pos_mm = best_pos;
+    return true;
+}
+
+bool lineIsSlightlyWide(const LineInfo& line, float prior_mm, float pitch_mm) {
+    const uint8_t mask = line.black_mask;
+    const uint8_t groups = mask & ~(mask << 1);
+    return __builtin_popcount(mask) == 4 && __builtin_popcount(groups) == 1 &&
+           fabsf(line.pos_mm - prior_mm) <= 1.5f * pitch_mm;
 }

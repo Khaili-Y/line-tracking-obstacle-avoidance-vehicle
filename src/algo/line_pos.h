@@ -15,3 +15,7 @@ struct LineInfo {
 
 /* norm : 8 路黑度，0 = 白，1 = 黑；pitch_mm：探头间距 */
 LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed);
+
+// 给数字循迹选取离上一可信线位最近的窄黑区。原始位图仍用于起终点判定。
+bool lineTrackingPosition(const LineInfo& line, float prior_mm, float pitch_mm, bool reversed, float& pos_mm);
+bool lineIsSlightlyWide(const LineInfo& line, float prior_mm, float pitch_mm);

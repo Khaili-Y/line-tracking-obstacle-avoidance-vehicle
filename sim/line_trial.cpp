@@ -147,7 +147,7 @@ Path makeCourse(const std::string& name) {
     } else if (name == "shallowl" || name == "shallowr") {
         const double direction = name == "shallowr" ? 1.0 : -1.0;
         arc(path, heading, direction * pi / 6, 320.0);
-    } else if (name == "shallow-s") {
+    } else if (name == "shallow-s" || name == "shadow-s") {
         arc(path, heading, pi / 8, 240.0);
         straight(path, heading, 70.0);
         arc(path, heading, -pi / 4, 240.0);
@@ -191,6 +191,19 @@ uint8_t sensors(const Path& path, size_t localEdge, Point center, Point directio
     return mask;
 }
 
+uint8_t shadowMask(uint8_t mask, double progress, int step) {
+    if (progress >= 420.0 && progress < 485.0) {
+        const uint8_t wide = mask | (mask << 1) | (mask >> 1);
+        const uint8_t groups = wide & ~(wide << 1);
+        if (__builtin_popcount(wide) == 4 && __builtin_popcount(groups) == 1) return wide;
+    }
+    if ((progress < 545.0 || progress >= 615.0) && (progress < 870.0 || progress >= 935.0)) return mask;
+    const int phase = step % 17;
+    if (phase < 2) return 0;  // 两帧全白，模拟数字门限短暂翻转。
+    if (phase < 12) return mask | ((mask & 0x0f) ? 0x80 : 0x01);
+    return mask;
+}
+
 double steadySpeed(double pwm, double gain) {
     const double magnitude = std::max(0.0, std::abs(pwm) - motorDeadband);
     return std::copysign(fullSpeed * gain * magnitude / (1.0 - motorDeadband), pwm);
@@ -220,7 +233,7 @@ struct Drive {
     }
 };
 
-void run(const Path& path, double cruise, double rightGain, float kp, float kd) {
+void run(const Path& path, double cruise, double rightGain, float kp, float kd, bool shadow) {
     // The starting gray bar is centered on the start stripe and parallel to it.
     double heading = std::atan2(path.startNormal.y, path.startNormal.x);
     Point position = path.points.front() - forward(heading) * sensorLead;
@@ -257,11 +270,17 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd) 
         localEdge = sensorHit.edge;
         bestProgress = std::max(bestProgress, sensorHit.progress);
         mock_gray = sensors(path, localEdge, position, direction);
+        if (shadow) mock_gray = shadowMask(mock_gray, sensorHit.progress, step);
         gray.scan();
         const auto line = lineAnalyze(gray.norm(), GRAY_PITCH_MM, GRAY_REVERSED);
         // Deliberately present close obstacles. Pure line mode must ignore them.
         const auto cmd = fsm.update(line, IR_DETECT_MM, IR_DETECT_MM, dt);
+#if defined(LINE_FOLLOW_MOTOR_START_PWM)
+        const auto state = fsm.state();
+        motor.set(cmd.left, cmd.right, state == Fsm::ST_TRACK || state == Fsm::ST_LOST);
+#else
         motor.set(cmd.left, cmd.right);
+#endif
         drive.acceptSerialFrame();
         if (fsm.state() == Fsm::ST_AVOID) throw std::runtime_error("Avoidance was enabled");
         if (fsm.state() == Fsm::ST_LOST) {
@@ -309,7 +328,8 @@ int main(int argc, char** argv) {
     try {
         const float kp = argc == 6 ? std::stof(argv[4]) : KP_DEFAULT;
         const float kd = argc == 6 ? std::stof(argv[5]) : KD_DEFAULT;
-        run(makeCourse(argv[1]), std::stod(argv[2]), std::stod(argv[3]), kp, kd);
+        const std::string course = argv[1];
+        run(makeCourse(course), std::stod(argv[2]), std::stod(argv[3]), kp, kd, course == "shadow-s");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

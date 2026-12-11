@@ -123,7 +123,7 @@ function options(select, entries, defaultValue) {
 }
 
 options(el("course"), Object.entries(trial.labels), "map");
-options(el("speed"), trial.speeds.map(value => [value, Math.round(100 * value) + "%"]), "0.38");
+options(el("speed"), trial.speeds.map(value => [value, Math.round(100 * value) + "%"]), trial.speeds[0]);
 options(el("gain"), trial.gains.map(value => [value, Math.round(100 * value) + "%"]), "1.00");
 options(el("version"), Object.keys(trial.runs).map(value => [value, versions[value]]), "current");
 el("overlayLabel").hidden = !trial.runs.baseline;

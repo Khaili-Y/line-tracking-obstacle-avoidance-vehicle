@@ -8,8 +8,9 @@ public:
     void setLimit(float lim)          { lim_ = lim; }
 
     /* e  : 位置误差（mm），de : 误差变化率（mm/s） */
-    float step(float e, float de) {
-        float u = kp_ * e + kd_ * de;
+    float step(float e, float de, float d_limit = INFINITY) {
+        const float d = fmaxf(-d_limit, fminf(kd_ * de, d_limit));
+        float u = kp_ * e + d;
         if (u >  lim_) return  lim_;
         if (u < -lim_) return -lim_;
         return u;

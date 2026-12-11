@@ -453,7 +453,9 @@ void loop() {
             l = (int16_t)lroundf((float)l * k);
             r = (int16_t)lroundf((float)r * k);
         }
-        g_motor.set(l, r);
+        const auto state = g_fsm.state();
+        const bool compensate_deadzone = LINE_FOLLOW_ONLY && (state == Fsm::ST_TRACK || state == Fsm::ST_LOST);
+        g_motor.set(l, r, compensate_deadzone);
     }
 
     /* --- 遥测 --- */

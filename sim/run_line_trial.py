@@ -33,8 +33,9 @@ SHALLOW_COURSES = {
     "shallowl": "浅左弯 · 30° / R320 mm",
     "shallowr": "浅右弯 · 30° / R320 mm",
     "shallow-s": "连续浅弯 · R240 mm",
+    "shadow-s": "连续浅弯 · 数字灰度干扰",
 }
-SPEEDS = ("0.38", "0.45", "0.55", "0.70")
+SPEEDS = ("0.34", "0.38", "0.45", "0.55", "0.70")
 GAINS = ("0.88", "1.00", "1.12")
 SOURCES = ("algo/line_pos.cpp", "algo/tracker.cpp", "app/fsm.cpp",
            "app/avoider.cpp", "bsp/gray8.cpp", "bsp/motor.cpp")

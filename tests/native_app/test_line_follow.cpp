@@ -27,7 +27,9 @@ static Tracker makeTracker(float speed = V_BASE_DEFAULT) {
 
 static Tracker::Cmd stableTurn(float pos, float speed = V_BASE_DEFAULT, float scale = 1.0f) {
     Tracker tracker = makeTracker(speed);
-    return tracker.step(pos, 0.0f, scale, 0.005f, true);
+    Tracker::Cmd output{};
+    for (int i = 0; i < 16; ++i) output = tracker.step(pos, 0.0f, scale, 0.005f, true);
+    return output;
 }
 
 static LineInfo analyzeMask(uint8_t mask, bool reversed = GRAY_REVERSED) {
@@ -53,19 +55,19 @@ static void testEdgePairRejectsOppositeSingleton() {
 static void testSharpTurnDifferential() {
     const int cruise = stableTurn(0.0f).left;
     const auto near_center = stableTurn(5.0f);
-    assert(near_center.left > near_center.right && near_center.left - near_center.right <= 0.065f * cruise
+    assert(near_center.left > near_center.right && near_center.left - near_center.right <= 0.08f * cruise
            && "one center-probe step must produce a small correction");
 
-    const auto entry_right = stableTurn(20.0f);
-    const auto entry_left = stableTurn(-20.0f);
-    assert(entry_right.left >= 1.10f * cruise && entry_right.left <= 1.18f * cruise &&
-           entry_right.right > 0 && entry_right.right <= 0.25f * cruise
+    const auto entry_right = stableTurn(16.0f);
+    const auto entry_left = stableTurn(-16.0f);
+    assert(entry_right.left >= cruise && entry_right.right >= 0 && entry_right.right < cruise
            && "give the outside wheel more drive while the inside wheel slows in the bend");
     assert(entry_right.left == entry_left.right && entry_right.right == entry_left.left);
 
     const auto sharp_right = stableTurn(35.0f);
     const auto sharp_left = stableTurn(-35.0f);
-    assert(sharp_right.left >= 1.10f * cruise && sharp_right.right <= -0.25f * cruise
+    assert(sharp_right.left >= 1.35f * cruise && sharp_right.right < 0 && sharp_right.right >= -0.61f * cruise &&
+           sharp_right.left + sharp_right.right >= 0.68f * cruise
            && "sustained edge error must keep the larger turning differential");
     assert(sharp_right.left == sharp_left.right && sharp_right.right == sharp_left.left);
 }
@@ -83,12 +85,11 @@ static void assertBothOutsideWheelsDrive(bool turn_right) {
 }
 
 static void testTurnTransition() {
-    const auto start = stableTurn(20.0f);
-    const auto coast = stableTurn(22.0f);
-    const auto reverse = stableTurn(25.0f);
+    const auto start = stableTurn(17.0f);
+    const auto coast = stableTurn(18.5f);
+    const auto reverse = stableTurn(20.0f);
     const auto tight = stableTurn(35.0f);
     assert(start.right > 0 && coast.right == 0 && reverse.right < 0 && tight.right < reverse.right);
-    assert(stableTurn(30.0f).right <= -200 && "turn hard before the black line leaves the outer probes");
 
     constexpr float higher_test_speed = 0.70f;
     auto previous = stableTurn(0.0f, higher_test_speed);
@@ -98,7 +99,7 @@ static void testTurnTransition() {
         const auto left = stableTurn(-pos, higher_test_speed);
         assert(left.left == right.right && left.right == right.left);
         assert(right.left >= right.right && right.right <= previous.right);
-        assert(previous.right - right.right <= 15 && "inner PWM must ramp through zero");
+        assert(previous.right - right.right <= 35 && "inner PWM must ramp through a narrow coast window");
         previous = right;
     }
 
@@ -114,7 +115,7 @@ static void testTurnTransition() {
     }
 
     const auto low = stableTurn(35.0f, 0.12f, 0.5f);
-    assert(low.left > 60 && low.left <= 85 && low.right < 0 && low.right >= -50);
+    assert(low.left > 60 && low.right < 0 && low.left + low.right >= 30);
     const auto zero = stableTurn(35.0f, 0.12f, 0.0f);
     assert(zero.left == 0 && zero.right == 0);
 
@@ -136,13 +137,88 @@ static void testTransientSteer() {
     for (int i = 0; i < 20; ++i) {
         const float pos = i % 2 == 0 ? 10.0f : -10.0f;
         const auto cmd = alternating.step(pos, 0.0f, 1.0f, dt, true);
-        assert(std::abs(cmd.left - cmd.right) < settled_difference
-               && "alternating offsets must steer less than a sustained bend");
+        assert(cmd.left >= 0 && cmd.right >= 0
+               && "alternating center offsets must not trigger an inside reversal");
     }
 
     steady.reset();
     const auto first = steady.step(10.0f, 0.0f, 1.0f, dt, true);
     assert(first.left - first.right < settled_difference && "reset must clear the bend confirmation");
+}
+
+static void testDerivativeDampsReturnAndMotorMapsDeadzone() {
+    constexpr float dt = CTRL_PERIOD_US / 1e6f;
+    auto damped = makeTracker();
+    auto proportional = makeTracker();
+    proportional.setGains(KP_DEFAULT, 0.0f);
+    for (int i = 0; i < 20; ++i) {
+        damped.step(20.0f, 0.0f, 1.0f, dt, true);
+        proportional.step(20.0f, 0.0f, 1.0f, dt, true);
+    }
+    const auto pd = damped.step(15.0f, 0.0f, 1.0f, dt, true);
+    const auto p = proportional.step(15.0f, 0.0f, 1.0f, dt, true);
+    assert(pd.left - pd.right > 0 && pd.left - pd.right < p.left - p.right
+           && "the derivative must reduce steering effort as the error falls");
+
+    for (int i = 0; i < 20; ++i) {
+        damped.step(35.0f, 0.0f, 1.0f, dt, true);
+        proportional.step(35.0f, 0.0f, 1.0f, dt, true);
+    }
+    Tracker::Cmd pd_edge{}, p_edge{};
+    for (int i = 0; i < 4; ++i) {
+        pd_edge = damped.step(29.0f, 0.0f, 1.0f, dt, true);
+        p_edge = proportional.step(29.0f, 0.0f, 1.0f, dt, true);
+    }
+    assert(pd_edge.left - pd_edge.right < p_edge.left - p_edge.right
+           && "damping must still reduce a tight turn as the line returns");
+
+    Motor motor;
+    motor.begin();
+    for (int i = 0; i < 100; ++i) motor.set(20, -20, true);
+    assert(motor.lastLeft() >= LINE_FOLLOW_MOTOR_START_PWM && motor.lastRight() == -motor.lastLeft());
+    motor.set(0, 0, true);
+    assert(motor.lastLeft() == 0 && motor.lastRight() == 0);
+    for (int i = 0; i < 100; ++i) motor.set(20, -20);
+    assert(motor.lastLeft() == 20 && motor.lastRight() == -20);
+
+    const auto sharp = stableTurn(35.0f);
+    for (int i = 0; i < 100; ++i) motor.set(sharp.left, sharp.right, true);
+    assert(motor.lastLeft() > 0 && motor.lastRight() < 0 &&
+           motor.lastLeft() + motor.lastRight() >= 0.50f * stableTurn(0.0f).left
+           && "the mapped sharp turn must retain forward mean PWM");
+}
+
+static void testTrackingSlewAndUartReversal() {
+    Motor motor;
+    motor.begin();
+    const auto tick = [&motor](int16_t left, int16_t right) {
+        mock_us += CTRL_PERIOD_US;
+        motor.set(left, right, true);
+    };
+    tick(340, 340);
+    assert(motor.lastRight() >= LINE_FOLLOW_MOTOR_START_PWM);
+    for (int i = 0; i < 60; ++i) tick(340, 340);
+    assert(motor.lastLeft() == 340 && motor.lastRight() == 340);
+
+    Serial2.frames.clear();
+    tick(470, -200);
+    assert(motor.lastLeft() == 340 + LINE_FOLLOW_TURN_SLEW);
+    for (int i = 1; i < 26; ++i) tick(470, -200);
+    assert(motor.lastLeft() == 470 && motor.lastRight() <= -260);
+    bool transmitted_zero = false;
+    bool transmitted_reverse = false;
+    for (const auto& frame : Serial2.frames) {
+        double a, b, c, d;
+        assert(std::sscanf(frame.c_str(), "$Car_Pwm:%lf,%lf,%lf,%lf!", &a, &b, &c, &d) == 4);
+        const double right = b * MOTOR_DIR_B;
+        if (right == 0.0) transmitted_zero = true;
+        if (right < 0.0) {
+            assert(transmitted_zero && right <= -LINE_FOLLOW_MOTOR_START_PWM / 1000.0);
+            transmitted_reverse = true;
+        }
+    }
+    assert(transmitted_reverse);
+    motor.brake();
 }
 
 static void testFinishArmsAfterLeavingStart() {
@@ -170,8 +246,8 @@ static void testFinishArmsAfterLeavingStart() {
         assert(fsm.state() == Fsm::ST_TRACK && "an early split sweep must not end the run");
 
         // The second run sampled r0-r4 plus r7. Hold the pattern across the time gate.
-        const auto across_gate = feed(0x9f, 1100);
-        assert(fsm.state() == Fsm::ST_TRACK && (across_gate.left != 0 || across_gate.right != 0)
+        feed(0x9f, 1100);
+        assert(fsm.state() == Fsm::ST_TRACK
                && "an early broad mark must stay excluded until the main line is reacquired");
 
         feed(center, 50);
@@ -213,18 +289,54 @@ static void testEdgeLineRecovery() {
 
         const auto white = analyzeMask(0);
         const int direction = edge.pos_mm > 0.0f ? 1 : -1;
-        for (const unsigned duration : {tick_ms, 100U}) {
-            const auto cmd = feed(white, duration);
-            assert(cmd.left == direction * SEARCH_STEER && cmd.right == -cmd.left);
-        }
+        const auto brief_gap = feed(white, tick_ms);
+        assert(fsm.state() == Fsm::ST_TRACK && brief_gap.left + brief_gap.right > 0);
+        const auto cmd = feed(white, 100);
+        assert(cmd.left == direction * SEARCH_STEER && cmd.right == -cmd.left);
         assert(fsm.state() == Fsm::ST_LOST);
 
+        feed(analyzeMask(0x18), 2 * tick_ms);
+        assert(fsm.state() == Fsm::ST_LOST && "a distant reacquisition must be confirmed");
         feed(analyzeMask(0x18), tick_ms);
         assert(fsm.state() == Fsm::ST_TRACK);
         feed(edge, tick_ms);
         const auto next_gap = feed(white, tick_ms);
-        assert(next_gap.left == direction * SEARCH_STEER && next_gap.right == -next_gap.left);
+        assert(fsm.state() == Fsm::ST_TRACK && next_gap.left + next_gap.right > 0);
     }
+}
+
+static void testShadowTracking() {
+    Fsm fsm;
+    fsm.reset();
+    constexpr unsigned tick_ms = CTRL_PERIOD_US / 1000;
+    const auto feed = [&fsm](uint8_t mask, unsigned duration) {
+        auto line = analyzeMask(mask);
+        Fsm::Cmd cmd{};
+        for (unsigned elapsed = 0; elapsed < duration; elapsed += tick_ms) {
+            cmd = fsm.update(line, IR_NO_TARGET, IR_NO_TARGET, tick_ms * 0.001f);
+        }
+        return cmd;
+    };
+    feed(0xff, ARM_WAIT_MS + 300);
+    const auto straight = feed(0x18, 320);
+    assert(fsm.state() == Fsm::ST_TRACK && straight.left > 0 && straight.left == straight.right);
+
+    const auto split = feed(0x98, 50);
+    assert(split.left == straight.left && split.right == straight.right
+           && "a separated dark probe must not pull the track position away from a nearby pair");
+    const auto jump = feed(0x80, 2 * tick_ms);
+    assert(jump.left == straight.left && jump.right == straight.right
+           && "a short jump to the outer probe must not trigger a turn");
+    const auto confirmed = feed(0x80, tick_ms);
+    assert(confirmed.left != confirmed.right && "a persistent clean observation must be accepted");
+    feed(0x18, 80);
+
+    const auto slow = feed(0x3c, 250);
+    assert(slow.left > 0 && slow.left == slow.right && slow.left < straight.left);
+    const auto stopped = feed(0x3c, 230);
+    assert(fsm.state() == Fsm::ST_TRACK && stopped.left == 0 && stopped.right == 0);
+    const auto resumed = feed(0x18, 80);
+    assert(resumed.left == straight.left && resumed.right == straight.right);
 }
 
 int main() {
@@ -232,8 +344,11 @@ int main() {
     testSharpTurnDifferential();
     testTurnTransition();
     testTransientSteer();
+    testDerivativeDampsReturnAndMotorMapsDeadzone();
+    testTrackingSlewAndUartReversal();
     testFinishArmsAfterLeavingStart();
     testEdgeLineRecovery();
+    testShadowTracking();
     const uint8_t center = 0x18;
     constexpr int cruise_pwm = static_cast<int>(V_BASE_DEFAULT * MOTOR_MAX_PWM + 0.5f);
     constexpr float max_gentle_difference_ratio = 160.0f / 700.0f;

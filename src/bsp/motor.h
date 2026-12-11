@@ -6,7 +6,7 @@
 class Motor {
 public:
     void begin();
-    void set(int16_t left, int16_t right);
+    void set(int16_t left, int16_t right, bool compensate_deadzone = false);
     void setWheel(uint8_t channel, int16_t pwm);
     void brake();
 
@@ -19,8 +19,8 @@ public:
      * 只影响行进中的比例，停车不受影响。 */
     void setTrim(float left, float right);
 
-    int16_t lastLeft()  const { return cur_l_; }
-    int16_t lastRight() const { return cur_r_; }
+    int16_t lastLeft()  const { return pwm_l_; }
+    int16_t lastRight() const { return pwm_r_; }
     float   trimLeft()  const { return trim_l_; }
     float   trimRight() const { return trim_r_; }
     uint32_t frames()   const { return frames_; }   // 已发出的帧数，用来判断链路有没有在发
@@ -30,6 +30,10 @@ private:
 
     int16_t  cur_l_ = 0;
     int16_t  cur_r_ = 0;
+    int16_t  pwm_l_ = 0;
+    int16_t  pwm_r_ = 0;
+    int16_t  sent_l_ = 0;
+    int16_t  sent_r_ = 0;
     float    trim_l_ = MOTOR_TRIM_L;
     float    trim_r_ = MOTOR_TRIM_R;
     uint32_t frames_ = 0;
