@@ -26,6 +26,13 @@ TIGHT_COURSES = {
     "r80": "急右弯 · R80 mm",
     "sl80": "连续急弯 · 先左 R80 mm",
     "sr80": "连续急弯 · 先右 R80 mm",
+    "sl65": "连续反向弯 · 先左 R100 / R65 mm",
+    "sr65": "连续反向弯 · 先右 R100 / R65 mm",
+}
+SHALLOW_COURSES = {
+    "shallowl": "浅左弯 · 30° / R320 mm",
+    "shallowr": "浅右弯 · 30° / R320 mm",
+    "shallow-s": "连续浅弯 · R240 mm",
 }
 SPEEDS = ("0.38", "0.45", "0.55", "0.70")
 GAINS = ("0.88", "1.00", "1.12")
@@ -43,8 +50,8 @@ def compile_trial(source, binary):
     subprocess.run(command, cwd=PROJECT, check=True)
 
 
-def simulate(binary, course, speed, gain):
-    output = subprocess.check_output([binary, course, speed, gain], text=True)
+def simulate(binary, course, speed, gain, pd=()):
+    output = subprocess.check_output([binary, course, speed, gain, *pd], text=True)
     trace = []
     path = []
     for kind, *values in csv.reader(output.splitlines()):
@@ -66,9 +73,16 @@ def main():
     parser.add_argument("--output", type=Path, default=PROJECT / ".pio" / "line-trial")
     parser.add_argument("--baseline-src", type=Path, help="Optional pre-trial firmware src snapshot")
     parser.add_argument("--tight", action="store_true", help="Include mirrored tight bends and compact S bends")
+    parser.add_argument("--shallow", action="store_true", help="Include shallow bends and shallow S bends")
+    parser.add_argument("--pd", nargs=2, metavar=("KP", "KD"),
+                        help="Override the current firmware's simulated gains")
     parser.add_argument("--check", action="store_true", help="Require selected current default-speed runs to pass")
     args = parser.parse_args()
-    courses = {**COURSES, **TIGHT_COURSES} if args.tight else COURSES
+    courses = COURSES.copy()
+    if args.tight:
+        courses.update(TIGHT_COURSES)
+    if args.shallow:
+        courses.update(SHALLOW_COURSES)
     sources = {"current": PROJECT / "src"}
     if args.baseline_src:
         sources["baseline"] = args.baseline_src.resolve()
@@ -76,26 +90,28 @@ def main():
     data = {"labels": courses, "speeds": SPEEDS, "gains": GAINS, "paths": {}, "runs": {}}
     with tempfile.TemporaryDirectory(prefix="line-trial-") as build:
         for version, source in sources.items():
-            binary = Path(build) / version
+            binary = Path(build) / (f"{version}.exe" if os.name == "nt" else version)
             compile_trial(source, binary)
+            pd = args.pd if args.pd and version == "current" else ()
             version_runs = data["runs"][version] = {}
             for course in courses:
                 for speed in SPEEDS:
                     for gain in GAINS:
-                        path, result = simulate(binary, course, speed, gain)
+                        path, result = simulate(binary, course, speed, gain, pd)
                         data["paths"][course] = path
                         version_runs[course, speed, gain] = result
             verified = []
             for course in courses:
                 for gain in GAINS:
-                    _, result = simulate(binary, course, "-1", gain)
+                    _, result = simulate(binary, course, "-1", gain, pd)
                     verified.append((course, gain, result["summary"]))
             defaults = {result["base"] for _, _, result in verified}
             assert len(defaults) == 1, defaults
             default = defaults.pop()
             passing = sum(result["finish"] == 1 and result["lost_count"] == 0
                           for _, _, result in verified)
-            print(f"{version}: at default {default:.0%}, {passing}/{len(verified)} reached finish without LOST")
+            tuning = f" (Kp={pd[0]}, Kd={pd[1]})" if pd else ""
+            print(f"{version}{tuning}: at default {default:.0%}, {passing}/{len(verified)} reached finish without LOST")
             if args.check and version == "current":
                 failures = [(course, gain) for course, gain, result in verified
                             if result["finish"] != 1 or result["lost_count"] != 0]

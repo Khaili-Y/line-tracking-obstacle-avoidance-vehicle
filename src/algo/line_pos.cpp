@@ -55,7 +55,7 @@ LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
     r.narrow = r.active <= 3 && __builtin_popcount(group_starts) == 1;
     r.lost   = false;
 
-    if (LINE_FOLLOW_ONLY && r.active == 3) {
+    if (LINE_FOLLOW_PROFILE && r.active == 3) {
         // 外缘相邻两路压黑时，对侧的单点不参与转向重心。起终点仍使用原始压黑记录。
         constexpr uint8_t left_edge = 0x03;
         constexpr uint8_t right_edge = 0xc0;

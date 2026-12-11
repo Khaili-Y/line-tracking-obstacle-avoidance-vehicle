@@ -9,10 +9,35 @@
 #define INPUT 0
 #define OUTPUT 1
 #define INPUT_PULLUP 2
+#define INPUT_PULLDOWN 3
+#define CHANGE 4
 #define ADC_11db 3
 #define SERIAL_8N1 0
+#define ARDUINO_ISR_ATTR
+struct portMUX_TYPE {};
+#define portMUX_INITIALIZER_UNLOCKED {}
+inline void portENTER_CRITICAL(portMUX_TYPE*) {}
+inline void portEXIT_CRITICAL(portMUX_TYPE*) {}
+inline void portENTER_CRITICAL_ISR(portMUX_TYPE*) {}
+inline void portEXIT_CRITICAL_ISR(portMUX_TYPE*) {}
+struct MockInterrupt {
+    void (*handler)(void*) = nullptr;
+    void* context = nullptr;
+};
+inline MockInterrupt mock_interrupts[64];
+inline void attachInterruptArg(uint8_t pin, void (*handler)(void*), void* context, int) {
+    mock_interrupts[pin] = {handler, context};
+}
+inline void detachInterrupt(uint8_t pin) { mock_interrupts[pin] = {}; }
+inline void mockInputEdge(uint8_t pin, int value);
 inline uint64_t mock_us = 0;
 inline int mock_gpio[64] = {};
+inline void mockInputEdge(uint8_t pin, int value) {
+    if (mock_gpio[pin] == value) return;
+    mock_gpio[pin] = value;
+    const auto interrupt = mock_interrupts[pin];
+    if (interrupt.handler) interrupt.handler(interrupt.context);
+}
 inline uint8_t mock_gray = 0xff;
 inline bool mock_watch_sampling = false;
 inline bool mock_sampled_while_moving = false;

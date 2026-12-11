@@ -28,6 +28,7 @@ def main():
     ]}
     groups["test_motor_release"] = groups["test_motor_bench"]
     groups["test_line_follow"] = ["tests/native_app/test_line_follow.cpp", *groups["test_motor_bench"][1:]]
+    groups["test_ultrasonic"] = ["tests/native_app/test_ultrasonic.cpp", *groups["test_motor_bench"][1:]]
     flags = ["-std=c++11", "-Wall", "-Wextra", "-Itests/native", "-Isrc"]
     if sys.platform == "win32":
         flags += ["-static-libgcc", "-static-libstdc++"]
@@ -39,6 +40,8 @@ def main():
             options += ["-DDEBUG_CMDS=0"]
         if name == "test_line_follow":
             options += ["-DLINE_FOLLOW_ONLY=1"]
+        if name == "test_ultrasonic":
+            options += ["-DUSE_ULTRASONIC=1"]
         subprocess.run([compiler, *options, *sources, "-o", str(executable)], cwd=root, check=True)
         subprocess.run([str(executable)], cwd=root, check=True)
 

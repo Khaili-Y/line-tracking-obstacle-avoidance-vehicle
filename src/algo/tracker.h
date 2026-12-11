@@ -25,6 +25,7 @@ public:
 private:
     PD      pd_;
     float   race_rate_ = 0.0f;
+    float   same_side_s_ = 0.0f;
     float   prev_e_   = 0.0f;
     bool    first_    = true;
     float   base_v_   = 0.0f;

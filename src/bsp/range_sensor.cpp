@@ -1,6 +1,88 @@
 #include "bsp/range_sensor.h"
 #include "algo/pid.h"
 
+#if USE_ULTRASONIC
+namespace {
+constexpr uint8_t trig_pins[] = {PIN_US_TRIG_L, PIN_US_TRIG_R};
+constexpr uint8_t echo_pins[] = {PIN_IR_L, PIN_IR_R};
+constexpr uint8_t idle = 2;
+constexpr float mm_per_echo_us = 0.1713f;  // 约 20°C，声波走一个来回。
+static_assert(2 * US_SLOT_US >= 200000UL, "HC-SR04 V2020 requires 200 ms per module");
+static_assert(US_ECHO_TIMEOUT_US < US_SLOT_US, "Echo capture must finish before the next trigger");
+}
+
+void RangeSensor::begin() {
+    for (uint8_t side = 0; side < 2; ++side) {
+        pinMode(trig_pins[side], OUTPUT);
+        digitalWrite(trig_pins[side], LOW);
+        pinMode(echo_pins[side], INPUT_PULLDOWN);
+    }
+}
+
+void ARDUINO_ISR_ATTR RangeSensor::echoInterrupt(void* context) {
+    auto& sensor = *static_cast<RangeSensor*>(context);
+    portENTER_CRITICAL_ISR(&sensor.lock_);
+    if (sensor.active_ != idle && sensor.pulse_us_ == 0) {
+        const uint32_t now = micros();
+        if (digitalRead(echo_pins[sensor.active_]) == HIGH) {
+            sensor.rise_us_ = now;
+            sensor.saw_rise_ = true;
+        } else if (sensor.saw_rise_) {
+            const uint32_t elapsed = now - sensor.rise_us_;
+            if (elapsed >= 100 && elapsed <= US_ECHO_TIMEOUT_US) sensor.pulse_us_ = elapsed;
+            sensor.saw_rise_ = false;
+        }
+    }
+    portEXIT_CRITICAL_ISR(&sensor.lock_);
+}
+
+void RangeSensor::poll() {
+    const uint32_t now = micros();
+    const uint32_t age = now - started_us_;
+    portENTER_CRITICAL(&lock_);
+    const uint8_t captured_side = active_;
+    const uint32_t pulse = pulse_us_;
+    const bool complete = captured_side != idle && (pulse != 0 || age >= US_ECHO_TIMEOUT_US);
+    if (complete) active_ = idle;
+    portEXIT_CRITICAL(&lock_);
+
+    if (complete) {
+        detachInterrupt(echo_pins[captured_side]);
+        const float mm = pulse * mm_per_echo_us;
+        distance_[captured_side] = pulse > 0 && mm <= 4500.0f ? fmaxf(mm, 20.0f) : IR_NO_TARGET;
+        sampled_us_[captured_side] = now;
+    }
+
+    if (started_ && age < US_SLOT_US) return;
+    const uint8_t side = next_;
+    next_ ^= 1;
+    started_ = true;
+    started_us_ = micros();
+    if (digitalRead(echo_pins[side]) != LOW) {
+        // 高电平尚未释放：跳过这个时隙，不把旧脉冲误当作本次测距。
+        distance_[side] = IR_NO_TARGET;
+        sampled_us_[side] = started_us_;
+        return;
+    }
+
+    portENTER_CRITICAL(&lock_);
+    active_ = side;
+    pulse_us_ = 0;
+    saw_rise_ = false;
+    portEXIT_CRITICAL(&lock_);
+    attachInterruptArg(echo_pins[side], echoInterrupt, this, CHANGE);
+    digitalWrite(trig_pins[side], HIGH);
+    delayMicroseconds(12);
+    digitalWrite(trig_pins[side], LOW);
+}
+
+float RangeSensor::readMm(uint8_t which) {
+    return which < 2 && micros() - sampled_us_[which] < US_STALE_US ? distance_[which] : IR_NO_TARGET;
+}
+
+#else
+void RangeSensor::poll() {}
+
 void RangeSensor::begin() {
 #if IR_KIND == IR_KIND_ANALOG
     pinMode(PIN_IR_L, INPUT);
@@ -45,3 +127,4 @@ float RangeSensor::readMm(uint8_t which) {
     return hit ? IR_DETECT_MM : IR_NO_TARGET;
 #endif
 }
+#endif

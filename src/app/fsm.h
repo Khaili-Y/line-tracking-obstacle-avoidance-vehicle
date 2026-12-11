@@ -42,6 +42,7 @@ private:
     Cmd avoidanceSteer(const LineInfo& line, float dt);
     Cmd raceRecoverTurn();
     Cmd searchSteer(float dir, float v);
+    Cmd searchLostLine(float dir);
 
     State   st_      = ST_ARM;
     Tracker trk_;
@@ -68,7 +69,7 @@ private:
     uint8_t obst_cnt_  = 0;     /* 红外连续命中计数，滤掉赛段标识/计时门的闪断误触发 */
     uint8_t both_cnt_  = 0;
 
-    /* 障碍触发的迟滞：进了触发区就锁住，等距离回到 IR_CLEAR_MM 以外才允许再次触发
+    /* 障碍触发的迟滞：进了触发区就锁住，等距离回到 RANGE_CLEAR_MM 以外才允许再次触发
      * 否则避障途中贴着障碍物走，会被反复触发 */
     bool obstacle_armed_ = true;
 };

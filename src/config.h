@@ -16,17 +16,26 @@
 #define GRAY_NVS_NAMESPACE "silkcar"
 #define GRAY_NVS_MAGIC     0x3847   // '8G'，防止读到未初始化或旧格式的数据
 
-// MH-B 数字红外接超声波口的 ECHO 脚，TRIG 留空。
+// 双超声波扩展板：US-L = H2，US-R = H1。旧红外只使用对应的 ECHO 脚。
+#ifndef USE_ULTRASONIC
+#define USE_ULTRASONIC 0
+#endif
+#define PIN_US_TRIG_L 32
+#define PIN_US_TRIG_R 5
 #define PIN_IR_L 33
 #define PIN_IR_R 18
+#define US_SLOT_US 100000UL      // 左右交替，同一个 2020 版模块间隔至少 200 ms。
+#define US_ECHO_TIMEOUT_US 30000UL
+#define US_STALE_US (3 * US_SLOT_US)
 #define PIN_LED 2
 #define PIN_BTN 0
 #define IR_KIND_ANALOG 0
 #define IR_KIND_DIGITAL 1
 #define IR_KIND IR_KIND_DIGITAL
 #define IR_DIGITAL_ACTIVE_LOW 1
-#define IR_TRIGGER_MM 260.0f
-#define IR_CLEAR_MM 420.0f
+#define RANGE_TRIGGER_MM (USE_ULTRASONIC ? 220.0f : 260.0f)
+#define RANGE_CLEAR_MM (USE_ULTRASONIC ? 300.0f : 420.0f)
+#define RANGE_CONFIRM_CNT (USE_ULTRASONIC ? 1 : IR_CONFIRM_CNT)
 #define IR_NO_TARGET 9999.0f
 // 数字红外的检测状态在遥测中用等效值表示，现场距离由电位器和安装角度决定。
 #define IR_DETECT_MM 200.0f
@@ -60,6 +69,8 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #ifndef LINE_FOLLOW_ONLY
 #define LINE_FOLLOW_ONLY 0
 #endif
+// 超声版沿用纯循迹的起点、转向和终点逻辑，另启用避障。
+#define LINE_FOLLOW_PROFILE (LINE_FOLLOW_ONLY || USE_ULTRASONIC)
 
 // 两种固件都使用驱动板的完整千分比范围。
 #define MOTOR_MAX_PWM 1000
@@ -81,15 +92,16 @@ constexpr float ESTIMATED_MAX_MMPS =
     (BATTERY_FULL_V / MOTOR_RATED_V) * (MOTOR_MAX_PWM / 1000.0f);
 // 2S 满电 8.4 V，70% 指令对应理想平均电压约 5.9 V。
 #define CTRL_PERIOD_US 5000
-#define V_BASE_DEFAULT (LINE_FOLLOW_ONLY ? 0.38f : 0.70f)  // 纯循迹首轮仿真速度
-#define KP_DEFAULT (LINE_FOLLOW_ONLY ? 3.0f : 5.0f)
+#define US_CRUISE_MAX 0.28f
+#define V_BASE_DEFAULT (USE_ULTRASONIC ? US_CRUISE_MAX : (LINE_FOLLOW_ONLY ? 0.34f : 0.70f))
+#define KP_DEFAULT (LINE_FOLLOW_ONLY ? 2.1f : (USE_ULTRASONIC ? 3.0f : 5.0f))
 #define CURVE_REF_MM 10.0f
-#define V_AVOID 0.103f  // 延用定时盲走的原始占空比。
-#define AVOID_BASE_V_MAX 0.12f
+#define V_AVOID (USE_ULTRASONIC ? 0.23f : 0.103f)  // 超声试车档需在地面复核能否持续移动。
+#define AVOID_BASE_V_MAX (USE_ULTRASONIC ? US_CRUISE_MAX : 0.12f)
 
 // 丢线搜索基准与转向差速，保证在四驱地面阻力下能转得动。
 #define V_SEARCH (100.0f / MOTOR_MAX_PWM)
-#define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.012f : 0.025f)
+#define KD_DEFAULT (LINE_FOLLOW_PROFILE ? 0.012f : 0.025f)
 #define RACE_D_FILTER_SEC 0.025f
 #define STEER_MAX 100
 #define CURVE_DERATE 0.35f
@@ -98,7 +110,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 
 // 循迹分级转向：缓弯外侧略快、内侧慢转；急弯外侧正转、内侧反转。
 #define TURN_DEADBAND_DEMAND    0.05f  // demand = |u|/STEER_MAX；约 ±1 mm 内直行
-#define TURN_SHARP_DEMAND       0.55f  // 急弯过渡起点；纯循迹稳态偏差约 18.3 mm
+#define TURN_SHARP_DEMAND       0.55f  // 急弯过渡起点；纯循迹稳态偏差约 26.2 mm
 #define GENTLE_OUTSIDE_RATIO    1.15f  // 缓弯外侧最大增速倍数
 #define GENTLE_INSIDE_MIN       0.20f  // 缓弯末端内侧保留比例（慢速正转）
 #define SHARP_OUTSIDE_MIN_RATIO 1.15f  // 急弯起始外侧正转倍数
@@ -124,10 +136,10 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define AVOID_RECOVER_CONFIRM_FRAMES 12  // 以 5 ms 控制周期连续确认约 60 ms
 #define SEARCH_STEER 250
 
-// 比赛模式在启动命令后等两秒；纯循迹模式要求八路持续压黑两秒。
+// 比赛模式在启动命令后等两秒；纯循迹要求五路，超声版要求七路持续压黑两秒。
 #define ARM_WAIT_MS 2000
-#define LINE_FOLLOW_START_BLACK_N 7
-#define START_V_MAX (LINE_FOLLOW_ONLY ? 0.12f : 0.35f)
+#define LINE_FOLLOW_START_BLACK_N (LINE_FOLLOW_ONLY ? 5 : 7)
+#define START_V_MAX (LINE_FOLLOW_PROFILE ? 0.12f : 0.35f)
 #define RACE_ACCEL_CENTER_MS 400  // 过线后，黑线连续居中才开放比赛直行档。
 #define RACE_ACCEL_CENTER_MM (0.5f * GRAY_PITCH_MM)
 #define START_CLEAR_REF_PWM 120.0f  // 车尾过线的时间基准对应 12% 占空比。

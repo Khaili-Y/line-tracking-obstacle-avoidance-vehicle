@@ -77,7 +77,7 @@ static void startRun() {
     g_fsm.reset();
     applyParams();
     g_paused = false;
-    if (LINE_FOLLOW_ONLY) {
+    if (LINE_FOLLOW_PROFILE) {
         Serial.printf("# waiting for 2 s with at least %d black sensors\n", LINE_FOLLOW_START_BLACK_N);
     } else {
         Serial.println("# start: 2 s delay");
@@ -112,7 +112,8 @@ static void manualArm(bool four) {
 static void dbgHelp() {
     Serial.println("# ---- debug cmds ----");
     Serial.println("# raw        8 路原始电平 + 归一化");
-    Serial.println("# ir         左右红外(200=命中, 9999=无目标)");
+    Serial.println(USE_ULTRASONIC ? "# sonar      左右超声距离(mm, 9999=无有效回波)"
+                                 : "# ir         左右红外(200=命中, 9999=无目标)");
     Serial.println("# batt       VBAT 引脚 mV / 电压 / comp 系数");
     Serial.println("# m L R      手动左右千分比, 3s 自动刹车");
     Serial.println("# mp A B C D 四路独立千分比, 用来对轮子/测极性, 3s 自动刹车");
@@ -182,7 +183,7 @@ static void execCmd(const char* s) {
             return;
         }
         if (!strcmp(name, "v")) {
-            g_v = val = clampf(val, 0.0f, 1.0f);
+            g_v = val = clampf(val, 0.0f, USE_ULTRASONIC ? US_CRUISE_MAX : 1.0f);
             if (g_v == 0.0f) stopRun();
         } else if (!strcmp(name, "kp")) {
             g_kp = val = clampf(val, 0.0f, 20.0f);
@@ -215,10 +216,15 @@ static void execCmd(const char* s) {
         for (uint8_t i = 0; i < GRAY_N; i++) Serial.printf("%.0f ", n[i]);
         Serial.printf(" white=0x%02X black=0x%02X\n",
                       g_gray.whiteMask(), g_gray.blackMask());
-    } else if (!strcmp(s, "ir")) {
-        Serial.printf("# ir L=%.0f R=%.0f  (hit=%d, none=%d)\n",
-                      g_range.readMm(0), g_range.readMm(1),
-                      (int)IR_DETECT_MM, (int)IR_NO_TARGET);
+    } else if (!strcmp(s, "ir") || (USE_ULTRASONIC && !strcmp(s, "sonar"))) {
+        const float left = g_range.readMm(0), right = g_range.readMm(1);
+        if (USE_ULTRASONIC) {
+            Serial.printf("# sonar L=%.0f R=%.0f (mm; 9999=no echo; trigger=%.0f)\n",
+                          left, right, RANGE_TRIGGER_MM);
+        } else {
+            Serial.printf("# ir L=%.0f R=%.0f  (hit=%d, none=%d)\n",
+                          left, right, (int)IR_DETECT_MM, (int)IR_NO_TARGET);
+        }
     } else if (!strcmp(s, "batt")) {
 #if BATT_SENSE_ENABLE
         g_batt.poll(millis());
@@ -360,6 +366,9 @@ void setup() {
     if (LINE_FOLLOW_ONLY) {
         Serial.printf("# line follow only: at least %d sensors on black for 2 s to auto-start; finish stripe or BOOT stops\n",
                       LINE_FOLLOW_START_BLACK_N);
+    } else if (USE_ULTRASONIC) {
+        Serial.printf("# ultrasonic: paused; BOOT or start; hold %d black sensors for 2 s\n",
+                      LINE_FOLLOW_START_BLACK_N);
     }
     if (g_gray.loadedFromNvs()) {
         Serial.printf("# calibration loaded from NVS, white=0x%02X black=0x%02X\n",
@@ -384,6 +393,9 @@ void loop() {
     handleSerial();
     handleButton();
     g_batt.poll(millis());
+#if USE_ULTRASONIC
+    g_range.poll();
+#endif
 
     /* 等待期闪灯，提示还没开始跑 */
     if (g_paused) {

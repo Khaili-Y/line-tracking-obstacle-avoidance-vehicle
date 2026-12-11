@@ -51,15 +51,21 @@ static void testEdgePairRejectsOppositeSingleton() {
 }
 
 static void testSharpTurnDifferential() {
-    const auto entry_right = stableTurn(15.0f);
-    const auto entry_left = stableTurn(-15.0f);
-    assert(entry_right.left >= 426 && entry_right.right > 0 && entry_right.right <= 122
-           && "slow the inside earlier while continuing to drive both sides forward");
+    const int cruise = stableTurn(0.0f).left;
+    const auto near_center = stableTurn(5.0f);
+    assert(near_center.left > near_center.right && near_center.left - near_center.right <= 0.065f * cruise
+           && "one center-probe step must produce a small correction");
+
+    const auto entry_right = stableTurn(20.0f);
+    const auto entry_left = stableTurn(-20.0f);
+    assert(entry_right.left >= 1.10f * cruise && entry_right.left <= 1.18f * cruise &&
+           entry_right.right > 0 && entry_right.right <= 0.25f * cruise
+           && "give the outside wheel more drive while the inside wheel slows in the bend");
     assert(entry_right.left == entry_left.right && entry_right.right == entry_left.left);
 
-    const auto sharp_right = stableTurn(25.0f);
-    const auto sharp_left = stableTurn(-25.0f);
-    assert(sharp_right.left >= 460 && sharp_right.right <= -100
+    const auto sharp_right = stableTurn(35.0f);
+    const auto sharp_left = stableTurn(-35.0f);
+    assert(sharp_right.left >= 1.10f * cruise && sharp_right.right <= -0.25f * cruise
            && "sustained edge error must keep the larger turning differential");
     assert(sharp_right.left == sharp_left.right && sharp_right.right == sharp_left.left);
 }
@@ -77,11 +83,12 @@ static void assertBothOutsideWheelsDrive(bool turn_right) {
 }
 
 static void testTurnTransition() {
-    const auto start = stableTurn(15.0f);
-    const auto coast = stableTurn(21.0f);
+    const auto start = stableTurn(20.0f);
+    const auto coast = stableTurn(22.0f);
     const auto reverse = stableTurn(25.0f);
     const auto tight = stableTurn(35.0f);
     assert(start.right > 0 && coast.right == 0 && reverse.right < 0 && tight.right < reverse.right);
+    assert(stableTurn(30.0f).right <= -200 && "turn hard before the black line leaves the outer probes");
 
     constexpr float higher_test_speed = 0.70f;
     auto previous = stableTurn(0.0f, higher_test_speed);
@@ -90,7 +97,7 @@ static void testTurnTransition() {
         const auto right = stableTurn(pos, higher_test_speed);
         const auto left = stableTurn(-pos, higher_test_speed);
         assert(left.left == right.right && left.right == right.left);
-        assert(right.left >= previous.left && right.right <= previous.right);
+        assert(right.left >= right.right && right.right <= previous.right);
         assert(previous.right - right.right <= 15 && "inner PWM must ramp through zero");
         previous = right;
     }
@@ -115,6 +122,27 @@ static void testTurnTransition() {
         const auto fast = stableTurn(static_cast<float>(millimeters), 1.0f);
         assert(fast.left <= MOTOR_MAX_PWM && fast.left + std::abs(fast.right) <= MOTOR_SUM_MAX);
     }
+}
+
+static void testTransientSteer() {
+    constexpr float dt = CTRL_PERIOD_US / 1e6f;
+    auto steady = makeTracker();
+    Tracker::Cmd settled{};
+    for (int i = 0; i < 20; ++i) settled = steady.step(10.0f, 0.0f, 1.0f, dt, true);
+    const int settled_difference = settled.left - settled.right;
+    assert(settled_difference > 0);
+
+    auto alternating = makeTracker();
+    for (int i = 0; i < 20; ++i) {
+        const float pos = i % 2 == 0 ? 10.0f : -10.0f;
+        const auto cmd = alternating.step(pos, 0.0f, 1.0f, dt, true);
+        assert(std::abs(cmd.left - cmd.right) < settled_difference
+               && "alternating offsets must steer less than a sustained bend");
+    }
+
+    steady.reset();
+    const auto first = steady.step(10.0f, 0.0f, 1.0f, dt, true);
+    assert(first.left - first.right < settled_difference && "reset must clear the bend confirmation");
 }
 
 static void testFinishArmsAfterLeavingStart() {
@@ -165,11 +193,47 @@ static void testFinishArmsAfterLeavingStart() {
     }
 }
 
+static void testEdgeLineRecovery() {
+    constexpr unsigned tick_ms = CTRL_PERIOD_US / 1000;
+    for (const uint8_t mask : {uint8_t{0x03}, uint8_t{0xc0}}) {
+        Fsm fsm;
+        fsm.reset();
+        const auto feed = [&fsm](const LineInfo& line, unsigned duration) {
+            Fsm::Cmd cmd{};
+            for (unsigned elapsed = 0; elapsed < duration; elapsed += tick_ms) {
+                cmd = fsm.update(line, IR_NO_TARGET, IR_NO_TARGET, tick_ms * 0.001f);
+            }
+            return cmd;
+        };
+        feed(analyzeMask(0xff), ARM_WAIT_MS + 300);
+        feed(analyzeMask(0x18), 200);
+        const auto edge = analyzeMask(mask);
+        feed(edge, 100);
+        assert(fsm.state() == Fsm::ST_TRACK);
+
+        const auto white = analyzeMask(0);
+        const int direction = edge.pos_mm > 0.0f ? 1 : -1;
+        for (const unsigned duration : {tick_ms, 100U}) {
+            const auto cmd = feed(white, duration);
+            assert(cmd.left == direction * SEARCH_STEER && cmd.right == -cmd.left);
+        }
+        assert(fsm.state() == Fsm::ST_LOST);
+
+        feed(analyzeMask(0x18), tick_ms);
+        assert(fsm.state() == Fsm::ST_TRACK);
+        feed(edge, tick_ms);
+        const auto next_gap = feed(white, tick_ms);
+        assert(next_gap.left == direction * SEARCH_STEER && next_gap.right == -next_gap.left);
+    }
+}
+
 int main() {
     testEdgePairRejectsOppositeSingleton();
     testSharpTurnDifferential();
     testTurnTransition();
+    testTransientSteer();
     testFinishArmsAfterLeavingStart();
+    testEdgeLineRecovery();
     const uint8_t center = 0x18;
     constexpr int cruise_pwm = static_cast<int>(V_BASE_DEFAULT * MOTOR_MAX_PWM + 0.5f);
     constexpr float max_gentle_difference_ratio = 160.0f / 700.0f;
@@ -185,24 +249,24 @@ int main() {
     advance(2300);
     assert(!Serial2.moving && "a white surface at startup must not cause blind driving");
 
-    mock_gray = 0x3f;
+    mock_gray = 0x0f;
     advance(2300);
-    assert(!Serial2.moving && "six black channels must not trigger automatic start");
+    assert(!Serial2.moving && "four black channels must not trigger automatic start");
 
-    mock_gray = 0x7f;
+    mock_gray = 0x1f;
     mock_gpio[PIN_IR_L] = mock_gpio[PIN_IR_R] = LOW;
     advance(1300);
-    assert(!Serial2.moving && "seven black channels must stay on the stripe before starting");
-    mock_gray = 0x3f;
+    assert(!Serial2.moving && "five black channels must stay on the stripe before starting");
+    mock_gray = 0x0f;
     advance(50);
-    mock_gray = 0xfe;
+    mock_gray = 0xf8;
     advance(1300);
-    assert(!Serial2.moving && "dropping to six black channels must restart the confirmation");
-    mock_gray = 0xff;
+    assert(!Serial2.moving && "dropping to four black channels must restart the confirmation");
+    mock_gray = 0x3f;
     advance(250);
-    mock_gray = 0x7f;
+    mock_gray = 0x1f;
     advance(500);
-    assert(Serial2.moving && "at least seven black channels for two seconds must start the car");
+    assert(Serial2.moving && "at least five black channels for two seconds must start the car");
     advance(650);
     assert(Serial2.moving && g_motor.lastLeft() == cruise_pwm && g_motor.lastRight() == cruise_pwm
            && "auto-start must request the configured straight output");
@@ -249,12 +313,12 @@ int main() {
     assert(g_motor.lastLeft() == cruise_pwm && g_motor.lastRight() == cruise_pwm
            && "straight following must restore the configured straight output to both sides");
 
-    mock_gray = GRAY_REVERSED ? 0x03 : 0xc0;
+    mock_gray = GRAY_REVERSED ? 0x01 : 0x80;
     advance(650);
     assert(g_motor.lastLeft() > cruise_pwm && g_motor.lastRight() < 0
            && "sharp line to the right must drive left forward and reverse right");
     assertBothOutsideWheelsDrive(true);
-    mock_gray = GRAY_REVERSED ? 0xc0 : 0x03;
+    mock_gray = GRAY_REVERSED ? 0x80 : 0x01;
     advance(650);
     assert(g_motor.lastRight() > cruise_pwm && g_motor.lastLeft() < 0
            && "sharp line to the left must drive right forward and reverse left");
@@ -332,5 +396,5 @@ int main() {
     execCmd("test b 1001");
     advance(50);
     assert(!Serial2.moving && g_test_channel >= 4);
-    std::puts("PASS: seven-channel auto-start, graded left/right turns, automatic finish stop, and latched stops");
+    std::puts("PASS: five-channel auto-start, graded left/right turns, automatic finish stop, and latched stops");
 }

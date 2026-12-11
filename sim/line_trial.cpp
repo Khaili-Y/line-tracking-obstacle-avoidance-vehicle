@@ -144,11 +144,24 @@ Path makeCourse(const std::string& name) {
         arc(path, heading, pi / 2, 160.0);
         straight(path, heading, 100.0);
         arc(path, heading, -pi / 2, 160.0);
+    } else if (name == "shallowl" || name == "shallowr") {
+        const double direction = name == "shallowr" ? 1.0 : -1.0;
+        arc(path, heading, direction * pi / 6, 320.0);
+    } else if (name == "shallow-s") {
+        arc(path, heading, pi / 8, 240.0);
+        straight(path, heading, 70.0);
+        arc(path, heading, -pi / 4, 240.0);
+        straight(path, heading, 70.0);
+        arc(path, heading, pi / 8, 240.0);
     } else if (name == "sr80" || name == "sl80") {
         const double direction = name == "sr80" ? 1.0 : -1.0;
         arc(path, heading, direction * pi / 2, 80.0);
         straight(path, heading, 55.0);
         arc(path, heading, -direction * pi / 2, 80.0);
+    } else if (name == "sr65" || name == "sl65") {
+        const double direction = name == "sr65" ? 1.0 : -1.0;
+        arc(path, heading, direction * pi / 2, 100.0);
+        arc(path, heading, -direction * pi / 2, 65.0);
     } else if (name != "straight") {
         const double direction = name[0] == 'r' ? 1.0 : -1.0;
         arc(path, heading, direction * pi / 2, std::stod(name.substr(1)));
@@ -207,7 +220,7 @@ struct Drive {
     }
 };
 
-void run(const Path& path, double cruise, double rightGain) {
+void run(const Path& path, double cruise, double rightGain, float kp, float kd) {
     // The starting gray bar is centered on the start stripe and parallel to it.
     double heading = std::atan2(path.startNormal.y, path.startNormal.x);
     Point position = path.points.front() - forward(heading) * sensorLead;
@@ -216,6 +229,7 @@ void run(const Path& path, double cruise, double rightGain) {
     Fsm fsm;
     fsm.begin();
     if (cruise >= 0.0) fsm.tracker().setBaseSpeed(cruise);
+    fsm.tracker().setGains(kp, kd);
     Motor motor;
     motor.begin();
     Drive drive;
@@ -288,12 +302,14 @@ void run(const Path& path, double cruise, double rightGain) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: line_trial course cruise right-wheel-speed-gain\n");
+    if (argc != 4 && argc != 6) {
+        std::fprintf(stderr, "usage: line_trial course cruise right-wheel-speed-gain [kp kd]\n");
         return 2;
     }
     try {
-        run(makeCourse(argv[1]), std::stod(argv[2]), std::stod(argv[3]));
+        const float kp = argc == 6 ? std::stof(argv[4]) : KP_DEFAULT;
+        const float kd = argc == 6 ? std::stof(argv[5]) : KD_DEFAULT;
+        run(makeCourse(argv[1]), std::stod(argv[2]), std::stod(argv[3]), kp, kd);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
