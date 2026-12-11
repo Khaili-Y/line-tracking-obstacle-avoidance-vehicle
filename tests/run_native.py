@@ -27,15 +27,18 @@ def main():
         "src/bsp/battery.cpp",
     ]}
     groups["test_motor_release"] = groups["test_motor_bench"]
+    groups["test_line_follow"] = ["tests/native_app/test_line_follow.cpp", *groups["test_motor_bench"][1:]]
     flags = ["-std=c++11", "-Wall", "-Wextra", "-Itests/native", "-Isrc"]
     if sys.platform == "win32":
         flags += ["-static-libgcc", "-static-libstdc++"]
     for name, sources in groups.items():
         executable = output / (name + (".exe" if sys.platform == "win32" else ""))
         # The full-app Arduino fixture uses C++17 inline variables.
-        options = ["-Itests/native_app", *flags, "-std=c++17"] if name.startswith("test_motor_") else flags
+        options = ["-Itests/native_app", *flags, "-std=c++17"] if sources[0].startswith("tests/native_app/") else flags
         if name == "test_motor_release":
             options += ["-DDEBUG_CMDS=0"]
+        if name == "test_line_follow":
+            options += ["-DLINE_FOLLOW_ONLY=1"]
         subprocess.run([compiler, *options, *sources, "-o", str(executable)], cwd=root, check=True)
         subprocess.run([str(executable)], cwd=root, check=True)
 

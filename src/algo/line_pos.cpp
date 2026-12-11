@@ -6,15 +6,12 @@
  *   比"找最黑那一路"分辨率高得多（相当于亚探头插值），直线段能到 ±2 mm。
  */
 LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
-    LineInfo r;
-    r.pos_mm    = 0.0f;
-    r.lost      = true;
-    r.all_black = false;
-    r.active    = 0;
-    r.black_mask = 0;
+    LineInfo r{};
+    r.lost = true;
 
     float   sum_w  = 0.0f;
     float   sum_wx = 0.0f;
+    uint8_t active_mask = 0;
     uint8_t nblack = 0;                    /* 压黑的探头数，用于起终点判定 */
     const float c  = (GRAY_N - 1) * 0.5f;  /* 阵列中心序号 3.5 */
 
@@ -35,7 +32,8 @@ LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
 
         sum_w  += n;
         sum_wx += n * x;
-        r.active++;
+        ++r.active;
+        active_mask |= 1u << i;
     }
 
     /* 起终点判定优先：整排压黑时重心没有意义。
@@ -53,7 +51,28 @@ LineInfo lineAnalyze(const float* norm, float pitch_mm, bool reversed) {
         return r;
     }
 
+    const uint8_t group_starts = active_mask & ~(active_mask << 1);
+    r.narrow = r.active <= 3 && __builtin_popcount(group_starts) == 1;
     r.lost   = false;
+
+    if (LINE_FOLLOW_ONLY && r.active == 3) {
+        // 外缘相邻两路压黑时，对侧的单点不参与转向重心。起终点仍使用原始压黑记录。
+        constexpr uint8_t left_edge = 0x03;
+        constexpr uint8_t right_edge = 0xc0;
+        uint8_t edge = 0;
+        if ((active_mask & 0x0f) == left_edge && (r.black_mask & left_edge) == left_edge) {
+            edge = left_edge;
+        } else if ((active_mask & 0xf0) == right_edge && (r.black_mask & right_edge) == right_edge) {
+            edge = right_edge;
+        }
+        if (edge) {
+            const int stray = __builtin_ctz(active_mask ^ edge);
+            const float weight = norm[stray] > 1.0f ? 1.0f : norm[stray];
+            const float position = (stray - c) * pitch_mm;
+            sum_wx -= weight * (reversed ? -position : position);
+            sum_w -= weight;
+        }
+    }
     r.pos_mm = sum_wx / sum_w;
     return r;
 }

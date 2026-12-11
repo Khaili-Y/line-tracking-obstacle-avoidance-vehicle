@@ -26,8 +26,36 @@ static void checkFrame(unsigned channel, double expected) {
 int main() {
     mock_gpio[PIN_BTN] = HIGH;
     mock_gpio[PIN_IR_L] = mock_gpio[PIN_IR_R] = HIGH;
+    mock_gray = 0xff;
     setup();
-    advance(100);
+    advance(2100);
+    assert(g_paused && !Serial2.moving);
+    mock_gray = 0;
+    mock_gpio[PIN_BTN] = LOW;
+    advance(40);
+    mock_gpio[PIN_BTN] = HIGH;
+    advance(1000);
+    assert(!g_paused && !Serial2.moving);
+    advance(1400);
+    assert(g_fsm.state() == Fsm::ST_START && g_motor.lastLeft() == 350);
+    mock_gray = 0xff;
+    advance(30);
+    mock_gray = 0x18;
+    advance(2000);
+    assert(g_fsm.state() == Fsm::ST_TRACK);
+    assert(g_motor.lastLeft() == 700 && g_motor.lastRight() == 700);
+    mock_gray = GRAY_REVERSED ? 0x08 : 0x10;
+    advance(250);
+    assert(g_motor.lastLeft() > 700 && g_motor.lastRight() > 0 && g_motor.lastRight() < 700);
+    mock_gray = GRAY_REVERSED ? 0x01 : 0x80;
+    advance(200);
+    assert(g_motor.lastLeft() > 700 && g_motor.lastRight() < 0);
+    mock_gray = 0xff;
+    advance(40);
+    assert(!Serial2.moving && g_fsm.finished());
+    advance(2100);
+    assert(!Serial2.moving);
+    execCmd("stop");
     assert(g_paused && g_gray.calibrated() && !Serial2.moving);
     assert(!g_batt.valid() && g_batt.compScale() == 1.0f);
 
@@ -65,7 +93,7 @@ int main() {
     assert(g_paused && g_test_channel >= 4 && !Serial2.moving);
     std::puts("PASS: signed wheel test and immediate serial stop");
 
-    const char* invalid[] = {"test a 241", "test a -241", "test a 0",
+    const char* invalid[] = {"test a 1001", "test a -1001", "test a 0",
                              "test e 120", "test a 120 extra", "test a"};
     for (const char* command : invalid) {
         execCmd(command);

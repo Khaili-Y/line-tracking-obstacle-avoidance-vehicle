@@ -77,7 +77,11 @@ static void startRun() {
     g_fsm.reset();
     applyParams();
     g_paused = false;
-    Serial.println("# start: 2 s delay");
+    if (LINE_FOLLOW_ONLY) {
+        Serial.printf("# waiting for 2 s with at least %d black sensors\n", LINE_FOLLOW_START_BLACK_N);
+    } else {
+        Serial.println("# start: 2 s delay");
+    }
 }
 
 /* ---------------- 调试命令（DEBUG_CMDS=1 才有） ---------------- */
@@ -288,7 +292,7 @@ static void handleSerial() {
     }
 }
 
-// BOOT 短按启停。USB 拔下后，只要 ESP32 保持供电，标定可继续使用。
+// BOOT 短按启停；纯循迹自动起步时，BOOT 只用于停车。
 static void handleButton() {
     static bool observed = false;
     static bool pressed = false;
@@ -309,7 +313,7 @@ static void handleButton() {
         return;
     }
 #endif
-    if (g_test_channel < 4) stopRun();
+    if (LINE_FOLLOW_ONLY || g_test_channel < 4) stopRun();
     else if (g_paused || g_fsm.finished()) startRun();
     else stopRun();
 }
@@ -350,8 +354,13 @@ void setup() {
     g_batt.begin();
     g_fsm.begin();
     applyParams();
+    g_paused = !LINE_FOLLOW_ONLY || !g_gray.calibrated();
 
-    Serial.println("# silk-car stopped. start / stop / get; optional calw / calb / save");
+    Serial.println("# silk-car: start / stop / get; optional calw / calb / save");
+    if (LINE_FOLLOW_ONLY) {
+        Serial.printf("# line follow only: at least %d sensors on black for 2 s to auto-start; finish stripe or BOOT stops\n",
+                      LINE_FOLLOW_START_BLACK_N);
+    }
     if (g_gray.loadedFromNvs()) {
         Serial.printf("# calibration loaded from NVS, white=0x%02X black=0x%02X\n",
                       g_gray.whiteMask(), g_gray.blackMask());

@@ -8,6 +8,8 @@ void Fsm::begin() {
     avo_.cancel();
     boot_ms_ = millis();
     st_ = ST_ARM;
+    race_center_ms_ = 0.0f;
+    finish_arm_narrow_ms_ = 0.0f;
 }
 
 void Fsm::reset() {
@@ -77,6 +79,9 @@ bool Fsm::stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active)
         (stripe_wide_cnt_ >= ALLBLACK_HOLD && stripe_split_seen_);
     const bool stripe = line.all_black ||
         (sweep_confirmed && __builtin_popcount(sweep_mask_) >= FINISH_BLACK_N);
+    // 高速掠过斜终点可能仅有两帧覆盖六路，利用同一扫描中相邻的宽线样本确认。
+    if (entry_active > 1 && stripe_wide_cnt_ >= ALLBLACK_HOLD &&
+        line.all_black && black_cnt_ >= ALLBLACK_HOLD - 2) return true;
     if (!stripe) black_cnt_ = 0;
     else if (black_cnt_ < ALLBLACK_HOLD) ++black_cnt_;
     return black_cnt_ >= ALLBLACK_HOLD;
@@ -104,31 +109,60 @@ Fsm::Cmd Fsm::updateStart(const LineInfo& line, float dt) {
 
     run_ms_ += dtms;
     lost_ms_ = line.lost ? lost_ms_ + dtms : 0.0f;
-    if (start_ms_ >= START_CLEAR_TIMEOUT_MS || lost_ms_ >= START_GAP_MS) {
+    const float timeout_ms = LINE_FOLLOW_ONLY ? LINE_FOLLOW_START_RETRY_MS : START_CLEAR_TIMEOUT_MS;
+    if (start_ms_ >= timeout_ms || (!LINE_FOLLOW_ONLY && lost_ms_ >= START_GAP_MS)) {
         st_ = ST_START_TIMEOUT;
         return {0, 0};
     }
 
     const bool leaving_stripe = clear_ms_ < START_STRAIGHT_EXIT_MS;
-    if (line.all_black || line.lost ||
-        (leaving_stripe && (line.active > 3 || fabsf(line.pos_mm) > 20.0f))) {
+    const bool confirm_narrow = LINE_FOLLOW_ONLY ? line.active <= 3 : line.narrow;
+    if (line.all_black || line.lost || (leaving_stripe && !confirm_narrow)) {
         clear_ms_ = 0.0f;
         trk_.reset();
-        return trk_.straight(speed);
+        if (line.all_black) last_pos_ = 0.0f;
+        if (!LINE_FOLLOW_ONLY && line.lost && last_pos_ != 0.0f &&
+            lost_ms_ < RACE_KEEP_TURN_MS) return raceRecoverTurn();
+        return trk_.straight(LINE_FOLLOW_ONLY && !line.lost ? base : speed);
     }
 
     if (leaving_stripe) {
         clear_ms_ += dtms * speed / START_V_MAX;
-        return trk_.straight(speed);
+        // 一看到窄线就转向，确认离开起步带后进入 TRACK。
+        if (LINE_FOLLOW_ONLY && clear_ms_ >= START_STRAIGHT_EXIT_MS) st_ = ST_TRACK;
     }
 
-    last_pos_ = line.pos_mm;
-    const Cmd cmd = trk_.step(line.pos_mm, 0.0f, base > speed ? speed / base : 1.0f, dt);
+    if (confirm_narrow) last_pos_ = line.pos_mm;
+    const Cmd cmd = trackLine(line.pos_mm, dt);
+    if (LINE_FOLLOW_ONLY || leaving_stripe) return cmd;
+
     // 按实际发出的前进命令折算。低速设置和转弯降速都延长过线余量。
-    const float straight_pwm = START_V_MAX * MOTOR_MAX_PWM;
-    clear_ms_ += dtms * clampf((cmd.left + cmd.right) / (2.0f * straight_pwm), 0.0f, 1.0f);
+    const float avg_pwm = 0.5f * (cmd.left + cmd.right);
+    clear_ms_ += dtms * fmaxf(avg_pwm, 0.0f) / START_CLEAR_REF_PWM;
     if (clear_ms_ >= START_CLEAR_MS) st_ = ST_TRACK;
     return cmd;
+}
+
+Fsm::Cmd Fsm::trackLine(float pos_mm, float dt) {
+    const float base = trk_.baseSpeed();
+    const bool waiting_for_straight = !LINE_FOLLOW_ONLY && race_center_ms_ < RACE_ACCEL_CENTER_MS;
+    const float scale = waiting_for_straight && base > START_V_MAX ? START_V_MAX / base : 1.0f;
+    return trk_.step(pos_mm, 0.0f, scale, dt, true);
+}
+
+Fsm::Cmd Fsm::avoidanceSteer(const LineInfo& line, float dt) {
+    const float base = trk_.baseSpeed();
+    const float scale = base > AVOID_BASE_V_MAX ? AVOID_BASE_V_MAX / base : 1.0f;
+    return trk_.step(line.pos_mm, avo_.offsetMm(), avo_.speedScale() * scale, dt);
+}
+
+Fsm::Cmd Fsm::raceRecoverTurn() {
+    const int16_t base_out = trk_.straight(clampf(trk_.baseSpeed(), 0.0f, START_V_MAX)).left;
+    const bool sharp = fabsf(last_pos_) >= 15.0f;
+    const int16_t outside = sharp && base_out < SHARP_OUTSIDE_FLOOR ? (int16_t)SHARP_OUTSIDE_FLOOR : base_out;
+    const int16_t inside  = sharp ? (int16_t)(-SHARP_REVERSE_FLOOR)
+                                  : (int16_t)lroundf((float)base_out * GENTLE_INSIDE_MIN);
+    return last_pos_ > 0.0f ? Cmd{outside, inside} : Cmd{inside, outside};
 }
 
 /* 固定偏置差速转向：dir > 0 右转（左轮快） */
@@ -146,21 +180,36 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
     float dtms = dt * 1000.0f;
 
     // 两侧持续同时触发时，在循迹、避障和搜索中都先停车。
-    const bool ambiguous = dL < IR_TRIGGER_MM && dR < IR_TRIGGER_MM &&
+    const bool ambiguous = !LINE_FOLLOW_ONLY && dL < IR_TRIGGER_MM && dR < IR_TRIGGER_MM &&
                            fabsf(dL - dR) < 60.0f;
     if (!ambiguous) both_cnt_ = 0;
     else if (both_cnt_ < IR_CONFIRM_CNT) ++both_cnt_;
     if (st_ != ST_ARM && both_cnt_ >= IR_CONFIRM_CNT) {
+        if (race_center_ms_ < RACE_ACCEL_CENTER_MS) race_center_ms_ = 0.0f;
         resetStripe();
+        avo_.resetRecoveryConfirmation();
         trk_.reset();
         return {0, 0};
     }
 
+    if (!LINE_FOLLOW_ONLY && race_center_ms_ < RACE_ACCEL_CENTER_MS) {
+        const bool centered = st_ == ST_TRACK && line.narrow &&
+            fabsf(line.pos_mm) < RACE_ACCEL_CENTER_MM && dL >= IR_TRIGGER_MM && dR >= IR_TRIGGER_MM;
+        race_center_ms_ = centered ? race_center_ms_ + dtms : 0.0f;
+    }
+
     switch (st_) {
 
-    /* 车停在线外，给出发指令后留时间放手。 */
+    /* 纯循迹在原地确认起步黑带；比赛模式在收到出发指令后等待。 */
     case ST_ARM: {
-        if (millis() - boot_ms_ >= (uint32_t)ARM_WAIT_MS) {
+        if (LINE_FOLLOW_ONLY) {
+            const bool on_start_stripe = __builtin_popcount(line.black_mask) >= LINE_FOLLOW_START_BLACK_N;
+            start_ms_ = on_start_stripe ? start_ms_ + dtms : 0.0f;
+            if (start_ms_ >= ARM_WAIT_MS) {
+                start_ms_ = 0.0f;
+                st_ = ST_START_CLEAR;
+            }
+        } else if (millis() - boot_ms_ >= (uint32_t)ARM_WAIT_MS) {
             st_ = ST_START;
         }
         return { 0, 0 };
@@ -168,7 +217,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
 
     case ST_START:
     case ST_START_CLEAR: {
-        const bool blocked = dL < IR_TRIGGER_MM || dR < IR_TRIGGER_MM;
+        const bool blocked = !LINE_FOLLOW_ONLY && (dL < IR_TRIGGER_MM || dR < IR_TRIGGER_MM);
         start_obstacle_ms_ = blocked ? start_obstacle_ms_ + dtms : 0.0f;
         if (start_obstacle_ms_ >= START_OBSTACLE_MS) {
             trk_.reset();
@@ -180,10 +229,17 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
     /* ---------------- 正常循迹 ---------------- */
     case ST_TRACK: {
         run_ms_ += dtms;
-        if (!line.lost) last_pos_ = line.pos_mm;
+        if (line.narrow || (LINE_FOLLOW_ONLY && !line.lost)) last_pos_ = line.pos_mm;
 
+        // 刚出起点时可能扫到分离黑区。先跑过起步段，再在连续窄线上开放终点判断。
+        if (LINE_FOLLOW_ONLY && finish_arm_narrow_ms_ < LINE_FOLLOW_FINISH_NARROW_MS) {
+            finish_arm_narrow_ms_ = run_ms_ >= LINE_FOLLOW_FINISH_ARM_MS && line.narrow
+                                 ? finish_arm_narrow_ms_ + dtms : 0.0f;
+        }
+        const bool finish_armed = !LINE_FOLLOW_ONLY ||
+                                  finish_arm_narrow_ms_ >= LINE_FOLLOW_FINISH_NARROW_MS;
         // 四路只作为横线候选的入口；确认后保留斜扫中段的窄黑区记录。
-        if (stripeDetected(line, dtms, 4)) {
+        if (finish_armed && stripeDetected(line, dtms, 4)) {
             st_ = ST_FINISH;
             return { 0, 0 };
         }
@@ -194,14 +250,21 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             if (lost_ms_ > (float)LOST_CONFIRM_MS) {
                 st_ = ST_LOST;
                 lost_search_ms_ = 0.0f;
+                if (!LINE_FOLLOW_ONLY && last_pos_ != 0.0f) return raceRecoverTurn();
                 return searchSteer(last_pos_ >= 0.0f ? 1.0f : -1.0f, V_SEARCH);
             }
+            if (!LINE_FOLLOW_ONLY) {
+                if (last_pos_ != 0.0f) return raceRecoverTurn();
+                return trk_.straight(clampf(trk_.baseSpeed(), 0.0f, START_V_MAX));
+            }
+            // 短暂读到全白时沿用最后的线位，避免弯中插入直行指令。
+            return trackLine(last_pos_, dt);
         } else {
             lost_ms_ = 0.0f;
         }
 
         /* 障碍触发（带迟滞 + 冷却） */
-        float near = (dL < dR) ? dL : dR;
+        float near = LINE_FOLLOW_ONLY ? IR_NO_TARGET : ((dL < dR) ? dL : dR);
         if (near > IR_CLEAR_MM) obstacle_armed_ = true;
 
         if (avoid_cd_ms_ > 0.0f) avoid_cd_ms_ -= dtms;
@@ -222,17 +285,17 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             obstacle_armed_ = false;
             obst_cnt_       = 0;
             st_ = ST_AVOID;
-            return trk_.step(line.pos_mm, avo_.offsetMm(), avo_.speedScale(), dt);
+            return avoidanceSteer(line, dt);
         }
 
-        return trk_.step(line.pos_mm, 0.0f, 1.0f, dt);
+        return trackLine(line.pos_mm, dt);
     }
 
     /* ---------------- 避障中 ---------------- */
     case ST_AVOID: {
         run_ms_ += dtms;
         avo_.update(line, dt);
-        if (!line.lost) last_pos_ = line.pos_mm;
+        if (!line.lost && !avo_.searchingForLine()) last_pos_ = line.pos_mm;
 
         if (avo_.timedOut()) {
             st_ = ST_FINISH;
@@ -242,16 +305,19 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
         if (!avo_.active()) {
             avoid_cd_ms_ = (float)AVOID_COOLDOWN_MS;
             st_ = ST_TRACK;
-            return trk_.step(line.pos_mm, 0.0f, 1.0f, dt);
+            return trackLine(line.pos_mm, dt);
         }
 
         /* 盲走段：线在视场外，只能直行 */
         if (avo_.straightMode()) return trk_.straight(V_AVOID);
 
-        /* 回线段但线还没抓到 → 朝线的方向蛇形搜索 */
-        if (line.lost) return searchSteer(avo_.searchDir(), V_SEARCH);
+        /* 回线未确认时继续定向搜索，黑字候选不进入循迹控制器。 */
+        if (line.lost || avo_.searchingForLine()) {
+            trk_.reset();
+            return searchSteer(avo_.searchDir(), V_SEARCH);
+        }
 
-        return trk_.step(line.pos_mm, avo_.offsetMm(), avo_.speedScale(), dt);
+        return avoidanceSteer(line, dt);
     }
 
     /* ---------------- 丢线搜索 ---------------- */
@@ -264,13 +330,18 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             lost_ms_ = 0.0f;
             trk_.reset();
             last_pos_ = line.pos_mm;
-            return trk_.step(line.pos_mm, 0.0f, 1.0f, dt);
+            return trackLine(line.pos_mm, dt);
         }
 
-        if (lost_search_ms_ > (float)LOST_GIVEUP_MS) {
+        const float giveup_ms = LINE_FOLLOW_ONLY ? LINE_FOLLOW_LOST_GIVEUP_MS : LOST_GIVEUP_MS;
+        const bool starting = LINE_FOLLOW_ONLY && run_ms_ < LINE_FOLLOW_START_RETRY_MS;
+        if (!starting && lost_search_ms_ > giveup_ms) {
             st_ = ST_FINISH;              /* 放弃，停车，别出界 */
             return { 0, 0 };
         }
+
+        if (!LINE_FOLLOW_ONLY && last_pos_ != 0.0f &&
+            lost_ms_ + lost_search_ms_ < RACE_KEEP_TURN_MS) return raceRecoverTurn();
 
         float dir = (last_pos_ >= 0.0f) ? 1.0f : -1.0f;
         if (lost_search_ms_ > (float)LOST_REVERSE_MS) dir = -dir;

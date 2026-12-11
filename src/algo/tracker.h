@@ -16,13 +16,15 @@ public:
      * offset_mm   : 期望的横向偏移（避障时用），控制目标变成 pos ≈ offset
      * speed_scale : 速度系数（1.0 = 基准速度）
      */
-    Cmd   step(float pos_mm, float offset_mm, float speed_scale, float dt);
+    Cmd   step(float pos_mm, float offset_mm, float speed_scale, float dt,
+               bool race_pace = false);
     Cmd   straight(float v);              /* 盲走：丢弃循迹，直行 */
 
     float lastErr() const { return prev_e_; }
 
 private:
     PD      pd_;
+    float   race_rate_ = 0.0f;
     float   prev_e_   = 0.0f;
     bool    first_    = true;
     float   base_v_   = 0.0f;

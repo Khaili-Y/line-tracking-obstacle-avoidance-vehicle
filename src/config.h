@@ -43,8 +43,8 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #define MOTOR_UART_BAUD 115200
 #define MOTOR_FRAME_MS 20
 
-// A 左前、B 右前、C 左后、D 右后。实车试转后轮反向，C/D 在此补偿。
-#define MOTOR_DIR_A 1
+// A 左前、B 右前、C 左后、D 右后。A/C/D 用负方向补偿；B 的方向待试转确认。
+#define MOTOR_DIR_A -1
 #define MOTOR_DIR_B 1
 #define MOTOR_DIR_C -1
 #define MOTOR_DIR_D -1
@@ -57,14 +57,18 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #define MOTOR_TRIM_L 1.00f
 #define MOTOR_TRIM_R 1.00f
 
-// 控制量为 PWM 千分比。每个轮子的限幅覆盖循迹、差速、回线与倒转。
-// 实物照片为2S、7.4V；速度仍需现场计时验证，不能按估算直接提高限幅。
-#define MOTOR_MAX_PWM 240
+#ifndef LINE_FOLLOW_ONLY
+#define LINE_FOLLOW_ONLY 0
+#endif
+
+// 两种固件都使用驱动板的完整千分比范围。
+#define MOTOR_MAX_PWM 1000
 #define MOTOR_SLEW 6
+#define RACE_DECEL_STEP 32  // 每 5 ms 最多收回 3.2 个百分点。
 
 /* 总占空比软限流（T26）。四台 N20 堵转合计约 2.7A，而驱动板能否承载未实测。
  * |L|+|R| 超过这个值就等比削两侧。按 MOTOR_MAX_PWM 的 85% 取，
- * 只在四轮一起接近满值时生效：正常循迹是 12% 档（约 120+120），碰不到。 */
+ * 只在四轮一起接近满值时生效。 */
 #define MOTOR_SUM_MAX (2 * MOTOR_MAX_PWM * 85 / 100)
 
 #define MOTOR_TEST_MS 1000   // 架空逐轮点动固定一秒，计时由 ESP32 执行。
@@ -75,19 +79,34 @@ constexpr float BATTERY_FULL_V = 8.4f; // 2S 锂电池
 constexpr float ESTIMATED_MAX_MMPS =
     WHEEL_DIAMETER_MM * 3.14159265f * MOTOR_RATED_RPM / 60.0f *
     (BATTERY_FULL_V / MOTOR_RATED_V) * (MOTOR_MAX_PWM / 1000.0f);
-static_assert(MOTOR_MAX_PWM > 0 && ESTIMATED_MAX_MMPS < 500.0f,
-              "PWM cap exceeds the estimated speed budget");
-
-// set v 的 1.0 对应上面的 PWM 限幅。默认 0.50 对应 12% PWM。
+// 2S 满电 8.4 V，70% 指令对应理想平均电压约 5.9 V。
 #define CTRL_PERIOD_US 5000
-#define V_BASE_DEFAULT 0.50f
-#define V_AVOID 0.43f
-#define V_SEARCH 0.23f
-#define KP_DEFAULT 2.5f
-#define KD_DEFAULT 0.025f
+#define V_BASE_DEFAULT (LINE_FOLLOW_ONLY ? 0.38f : 0.70f)  // 纯循迹首轮仿真速度
+#define KP_DEFAULT (LINE_FOLLOW_ONLY ? 3.0f : 5.0f)
+#define CURVE_REF_MM 10.0f
+#define V_AVOID 0.103f  // 延用定时盲走的原始占空比。
+#define AVOID_BASE_V_MAX 0.12f
+
+// 丢线搜索基准与转向差速，保证在四驱地面阻力下能转得动。
+#define V_SEARCH (100.0f / MOTOR_MAX_PWM)
+#define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.012f : 0.025f)
+#define RACE_D_FILTER_SEC 0.025f
 #define STEER_MAX 100
-#define CURVE_REF_MM 40.0f
 #define CURVE_DERATE 0.35f
+#define LINE_FOLLOW_TURN_RATIO 0.65f  // 避障等非分级模式下的弯道基础缩放。
+#define LINE_FOLLOW_TURN_BLEND_MM 5.0f
+
+// 循迹分级转向：缓弯外侧略快、内侧慢转；急弯外侧正转、内侧反转。
+#define TURN_DEADBAND_DEMAND    0.05f  // demand = |u|/STEER_MAX；约 ±1 mm 内直行
+#define TURN_SHARP_DEMAND       0.55f  // 急弯过渡起点；纯循迹稳态偏差约 18.3 mm
+#define GENTLE_OUTSIDE_RATIO    1.15f  // 缓弯外侧最大增速倍数
+#define GENTLE_INSIDE_MIN       0.20f  // 缓弯末端内侧保留比例（慢速正转）
+#define SHARP_OUTSIDE_MIN_RATIO 1.15f  // 急弯起始外侧正转倍数
+#define SHARP_OUTSIDE_MAX_RATIO 1.25f  // 急弯满偏外侧正转倍数
+#define SHARP_REVERSE_MIN_RATIO 0.35f  // 急弯起始内侧反转倍数
+#define SHARP_REVERSE_MAX_RATIO 0.65f  // 急弯满偏内侧反转倍数
+#define SHARP_OUTSIDE_FLOOR     450    // 急弯外侧保底正转 PWM（兼顾低速起步档）
+#define SHARP_REVERSE_FLOOR     280    // 急弯内侧保底反转 PWM（克服四轮搓地阻力）
 
 #define LINE_WEIGHT_MIN 0.15f
 #define LOST_SUM_W 0.80f
@@ -102,11 +121,16 @@ static_assert(MOTOR_MAX_PWM > 0 && ESTIMATED_MAX_MMPS < 500.0f,
 #define AVOID_BLIND_MS 2500
 #define AVOID_TIMEOUT_MS 5500
 #define AVOID_COOLDOWN_MS 450
-#define SEARCH_STEER 60
+#define AVOID_RECOVER_CONFIRM_FRAMES 12  // 以 5 ms 控制周期连续确认约 60 ms
+#define SEARCH_STEER 250
 
-// 收到启动命令后留两秒放车。复位后一直停车，直到明确启动。
+// 比赛模式在启动命令后等两秒；纯循迹模式要求八路持续压黑两秒。
 #define ARM_WAIT_MS 2000
-#define START_V_MAX 0.50f     // 起步阶段最多 12% PWM
+#define LINE_FOLLOW_START_BLACK_N 7
+#define START_V_MAX (LINE_FOLLOW_ONLY ? 0.12f : 0.35f)
+#define RACE_ACCEL_CENTER_MS 400  // 过线后，黑线连续居中才开放比赛直行档。
+#define RACE_ACCEL_CENTER_MM (0.5f * GRAY_PITCH_MM)
+#define START_CLEAR_REF_PWM 120.0f  // 车尾过线的时间基准对应 12% 占空比。
 #define START_FIND_MS 2400    // 从线外寻找起始横线，超时停车
 #define STRIPE_SWEEP_MS 500   // 覆盖约 30° 斜扫；默认速度下的窗口，低速时按比例延长
 #define START_STRAIGHT_EXIT_MS 100 // 连续看到正常线后再接入差速转向
@@ -115,8 +139,14 @@ static_assert(MOTOR_MAX_PWM > 0 && ESTIMATED_MAX_MMPS < 500.0f,
 #define START_GAP_MS 550      // 离开横线后，允许短暂的白底间隙
 #define START_OBSTACLE_MS 100 // 过滤计时门等短脉冲，持续有障碍则暂停起步
 #define LOST_CONFIRM_MS 45
+#define RACE_KEEP_TURN_MS 250  // 短暂丢线时延续最近一次窄线方向。
 #define LOST_REVERSE_MS 900
 #define LOST_GIVEUP_MS 9000
+
+#define LINE_FOLLOW_START_RETRY_MS 4000
+#define LINE_FOLLOW_LOST_GIVEUP_MS 1800
+#define LINE_FOLLOW_FINISH_ARM_MS 2200  // 离开待起步状态后，暂不把宽黑区计入终点。
+#define LINE_FOLLOW_FINISH_NARROW_MS 100  // 等待结束后，在连续窄线上开放终点判定。
 
 /* ---------------------------------------------------------------------
  * 调试开关

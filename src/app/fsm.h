@@ -38,6 +38,9 @@ private:
     bool stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active);
     void resetStripe();
     Cmd updateStart(const LineInfo& line, float dt);
+    Cmd trackLine(float pos_mm, float dt);
+    Cmd avoidanceSteer(const LineInfo& line, float dt);
+    Cmd raceRecoverTurn();
     Cmd searchSteer(float dir, float v);
 
     State   st_      = ST_ARM;
@@ -49,6 +52,8 @@ private:
     float start_ms_ = 0.0f;
     float sweep_ms_ = 0.0f;
     float clear_ms_ = 0.0f;
+    float race_center_ms_ = 0.0f;
+    float finish_arm_narrow_ms_ = 0.0f;
     float start_obstacle_ms_ = 0.0f;
     uint8_t sweep_mask_ = 0;
     uint8_t stripe_wide_cnt_ = 0;

@@ -14,14 +14,14 @@ void Avoider::trigger(int8_t obstacle_side) {
     t_       = 0.0f;
     t_total_ = 0.0f;
     offset_  = 0.0f;
-    rec_init_ = false;
+    resetRecoveryConfirmation();
 }
 
 void Avoider::cancel() {
     phase_  = PH_NONE;
     offset_ = 0.0f;
     t_ = t_total_ = 0.0f;
-    rec_init_ = false;
+    resetRecoveryConfirmation();
 }
 
 float Avoider::speedScale() const {
@@ -70,22 +70,34 @@ void Avoider::update(const LineInfo& line, float dt) {
             }
             break;
 
-        case PH_RECOVER:
-            /* 线还没找到时不拉偏移（拉了也没用），交给 FSM 搜索 */
-            if (!line.lost) {
-                /* 关键：首帧把偏移设成实测位置，令误差 e = 0，
-                 * 避免刚抓回线就被要求重新横移 */
-                if (!rec_init_) {
-                    offset_   = line.pos_mm;
-                    rec_init_ = true;
-                }
-                offset_ = moveToward(offset_, 0.0f, AVOID_SHIFT_RATE * dt);
-                if (fabsf(offset_) < 6.0f && fabsf(line.pos_mm) < 25.0f) {
-                    offset_ = 0.0f;
-                    phase_  = PH_NONE;
-                }
+        case PH_RECOVER: {
+            // 20 mm 主线在本车的探头间距下通常只压同一组 2–3 路。
+            const uint8_t groups = line.black_mask & ~(line.black_mask << 1);
+            const bool narrow_line = !line.lost && line.active >= 2 && line.active <= 3 &&
+                                     __builtin_popcount(groups) == 1;
+            const bool wrong_side = recovery_frames_ == 0 &&
+                                    line.pos_mm * side_ < -0.5f * GRAY_PITCH_MM;
+            const bool position_jumped = recovery_frames_ > 0 &&
+                                         fabsf(line.pos_mm - recovery_pos_mm_) > GRAY_PITCH_MM;
+            if (!narrow_line || wrong_side || position_jumped) {
+                resetRecoveryConfirmation();
+                break;
+            }
+
+            recovery_pos_mm_ = line.pos_mm;
+            if (searchingForLine()) {
+                ++recovery_frames_;
+                if (searchingForLine()) break;
+                offset_ = line.pos_mm;  // 确认后从当前线位开始逐步回正。
+            }
+
+            offset_ = moveToward(offset_, 0.0f, AVOID_SHIFT_RATE * dt);
+            if (fabsf(offset_) < 6.0f && fabsf(line.pos_mm) <= GRAY_PITCH_MM) {
+                offset_ = 0.0f;
+                phase_ = PH_NONE;
             }
             break;
+        }
 
         default:
             break;

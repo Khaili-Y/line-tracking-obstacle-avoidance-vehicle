@@ -10,7 +10,7 @@
  *
  *   SHIFT   灰度仍在视场内，靠偏移目标把车平移到线的一侧
  *   BLIND   线已出视场，短距直行通过障碍物（此时循迹无输入，只能开环）
- *   RECOVER 偏移拉回 0；若线还没找到，由 FSM 按 searchDir() 蛇形搜索
+ *   RECOVER 确认主线后把偏移拉回 0；确认前由 FSM 按 searchDir() 搜索
  */
 class Avoider {
 public:
@@ -18,12 +18,16 @@ public:
 
     void trigger(int8_t obstacle_side);      /* +1 障碍在右，-1 在左 */
     void cancel();
+    void resetRecoveryConfirmation() { recovery_frames_ = 0; }
     void update(const LineInfo& line, float dt);
 
     bool  active()       const { return phase_ != PH_NONE; }
     Phase phase()        const { return phase_; }
     bool  straightMode() const { return phase_ == PH_BLIND; }
     bool  timedOut()     const { return phase_ == PH_TIMEOUT; }
+    bool  searchingForLine() const {
+        return phase_ == PH_RECOVER && recovery_frames_ < AVOID_RECOVER_CONFIRM_FRAMES;
+    }
 
     float offsetMm()   const { return offset_; }
     float speedScale() const;
@@ -39,5 +43,6 @@ private:
     float  t_total_  = 0.0f;
     float  offset_   = 0.0f;
     float  shift_mm_ = AVOID_SHIFT_MM;
-    bool   rec_init_ = false;     /* RECOVER 首帧用实测位置初始化偏移 */
+    uint8_t recovery_frames_ = 0;
+    float recovery_pos_mm_ = 0.0f;
 };

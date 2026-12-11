@@ -4,7 +4,6 @@
 
 /* 总占空比软限流（T26）。四台 N20 堵转合计约 2.7A，单块驱动板能否承载还没实测，
  * 所以给 |L|+|R| 设一道天花板，超了就等比削两侧，两侧比例保持不变。
- * 正常循迹是 12% 档（约 120+120），离天花板还有一半，碰不到。
  *
  * 注意不能写 abs()：Arduino 里那是宏，对带副作用的表达式会求值两次。 */
 static void applySumLimit(int16_t& l, int16_t& r) {
@@ -27,7 +26,11 @@ static int16_t trimSide(int16_t v, float k) {
 
 static int16_t slew(int16_t current, int16_t target) {
     target = clamp_i16(target, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
-    return current + clamp_i16(target - current, -MOTOR_SLEW, MOTOR_SLEW);
+    // 入弯降速及急弯切入反转时快速响应，同向加速仍按原斜率避免猛冲。
+    const bool decel_or_reverse = (current > 0 && target < current) ||
+                                  (current < 0 && target > current);
+    const int step = decel_or_reverse ? RACE_DECEL_STEP : MOTOR_SLEW;
+    return current + clamp_i16(target - current, -step, step);
 }
 
 void Motor::begin() {
