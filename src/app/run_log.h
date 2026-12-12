@@ -7,6 +7,7 @@
 class RunLog {
     struct Summary {
         uint32_t elapsed_ms = 0, clear_ms = 0, lost_ms = 0, limited_ms = 0;
+        uint32_t lost_cnt = 0, max_lost_ms = 0, max_lost_at_ms = 0;
         uint32_t cruise_ms = 0, max_gap_ms = 0, frames = 0;
         uint32_t near_samples = 0;
         int32_t near_sum = 0;
@@ -14,11 +15,12 @@ class RunLog {
         bool timeout = false;
     };
     Summary run_;
-    uint32_t last_ms_ = 0, first_frame_ = 0;
+    uint32_t last_ms_ = 0, first_frame_ = 0, lost_start_ms_ = 0;
 
+    // A 版保留 runs1，B 版独立存两圈，往返烧录不会把另一版的记录当成本版。
     static void read(Preferences& prefs, Summary (&history)[2]) {
-        if (prefs.getBytesLength("runs1") == sizeof(history))
-            prefs.getBytes("runs1", history, sizeof(history));
+        if (prefs.getBytesLength("runs2") == sizeof(history))
+            prefs.getBytes("runs2", history, sizeof(history));
     }
 
     void save() const {
@@ -29,7 +31,7 @@ class RunLog {
             read(prefs, history);
             history[1] = history[0];
             history[0] = run_;
-            saved = prefs.putBytes("runs1", history, sizeof(history)) == sizeof(history);
+            saved = prefs.putBytes("runs2", history, sizeof(history)) == sizeof(history);
             prefs.end();
         }
         if (!saved) Serial.println("# run log save failed");
@@ -51,7 +53,20 @@ public:
         run_.elapsed_ms += ms;
         if (ms > run_.max_gap_ms) run_.max_gap_ms = ms;
         if (before == Fsm::ST_START_CLEAR) run_.clear_ms += ms;
-        if (before == Fsm::ST_LOST) run_.lost_ms += ms;
+        // 只在进出 LOST 时统计，包含搜索超时停车。用实际经过时间，避免 dt 截断。
+        if (before != fsm.state()) {
+            if (fsm.state() == Fsm::ST_LOST) {
+                ++run_.lost_cnt;
+                lost_start_ms_ = run_.elapsed_ms;
+            } else if (before == Fsm::ST_LOST) {
+                const uint32_t duration = run_.elapsed_ms - lost_start_ms_;
+                run_.lost_ms += duration;
+                if (duration > run_.max_lost_ms) {
+                    run_.max_lost_ms = duration;
+                    run_.max_lost_at_ms = lost_start_ms_;
+                }
+            }
+        }
         if (fsm.finished()) {
             run_.timeout = fsm.state() == Fsm::ST_START_TIMEOUT;
             run_.frames = motor.frames() - first_frame_;
@@ -80,11 +95,13 @@ public:
             const Summary& s = history[i];
             if (!s.elapsed_ms) continue;
             Serial.printf("# run%d %s ms=%u clear_ms=%u lost_ms=%u limited_ms=%u cruise_ms=%u "
-                          "base_pwm=%d near_pwm=%.1f near_n=%u max_gap_ms=%u frames=%u\n",
+                          "base_pwm=%d near_pwm=%.1f near_n=%u max_gap_ms=%u frames=%u "
+                          "lost_cnt=%u max_lost_ms=%u max_lost_at_ms=%u\n",
                           i + 1, s.timeout ? "START_TIMEOUT" : "FINISH", s.elapsed_ms, s.clear_ms,
                           s.lost_ms, s.limited_ms, s.cruise_ms, s.base_pwm,
                           s.near_samples ? s.near_sum / (2.0f * s.near_samples) : 0.0f,
-                          s.near_samples, s.max_gap_ms, s.frames);
+                          s.near_samples, s.max_gap_ms, s.frames,
+                          s.lost_cnt, s.max_lost_ms, s.max_lost_at_ms);
         }
     }
 };

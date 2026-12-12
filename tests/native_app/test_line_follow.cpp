@@ -415,7 +415,9 @@ static void testEdgeLineRecovery() {
         const int direction = edge.pos_mm > 0.0f ? 1 : -1;
         const auto brief_gap = feed(white, tick_ms);
         assert(fsm.state() == Fsm::ST_TRACK && brief_gap.left + brief_gap.right > 0);
-        feed(white, 45);
+        feed(white, 55);
+        assert(fsm.state() == Fsm::ST_TRACK && "a 60 ms white gap must preserve tracking");
+        feed(white, tick_ms);
         assert(fsm.state() == Fsm::ST_LOST);
         const auto cmd = feed(white, 100);
         assert(cmd.left == direction * SEARCH_STEER && cmd.right == -cmd.left);
@@ -425,22 +427,22 @@ static void testEdgeLineRecovery() {
         checkSearchFrame(direction > 0, 380, -360);
         assert(fsm.state() == Fsm::ST_LOST);
 
-        feed(analyzeMask(0x18), 2 * tick_ms);
+        feed(analyzeMask(0x18), tick_ms);
         assert(fsm.state() == Fsm::ST_LOST && "a distant reacquisition must be confirmed");
         feed(analyzeMask(0x18), tick_ms);
         assert(fsm.state() == Fsm::ST_TRACK);
         feed(edge, 100); // Confirm the fresh jump from the center back to the edge.
         const auto next_gap = feed(white, tick_ms);
         assert(fsm.state() == Fsm::ST_TRACK && next_gap.left + next_gap.right > 0);
-        feed(white, 45 + 1450);
+        feed(white, 60 + 1450);
         checkSearchFrame(direction > 0, 380, -360);
         // A distant candidate right at the deadline must get its confirmation frames.
-        const auto pending = feed(analyzeMask(0x18), 2 * tick_ms);
+        const auto pending = feed(analyzeMask(0x18), tick_ms);
         assert(fsm.state() == Fsm::ST_LOST && (pending.left - pending.right) * direction > 0);
         feed(analyzeMask(0x18), tick_ms);
         assert(fsm.state() == Fsm::ST_TRACK);
         feed(edge, 100);
-        feed(white, 50 + 1450);
+        feed(white, 65 + 1450);
         checkSearchFrame(direction > 0, 380, -360);
         const auto flipped = feed(white, tick_ms);
         assert((flipped.left - flipped.right) * direction < 0);
@@ -474,12 +476,82 @@ static void testSearchWithJitter() {
         elapsed += us;
         assert(cmd.left > cmd.right);
     }
-    for (int i = 0; i < 2; ++i) {
-        const auto cmd = tick(0x18, 5400);
-        assert(fsm.state() == Fsm::ST_LOST && cmd.left > cmd.right);
-    }
+    const auto cmd = tick(0x18, 5400);
+    assert(fsm.state() == Fsm::ST_LOST && cmd.left > cmd.right);
     tick(0x18, 5400);
     assert(fsm.state() == Fsm::ST_TRACK);
+}
+
+static void testMovingRecovery() {
+    Fsm fsm;
+    fsm.reset();
+    auto feed = [&](uint8_t mask, int frames = 1) {
+        Fsm::Cmd cmd{};
+        while (frames-- > 0)
+            cmd = fsm.update(analyzeMask(mask), IR_NO_TARGET, IR_NO_TARGET, CTRL_PERIOD_US * 1e-6f);
+        return cmd;
+    };
+    feed(0xff, 410);
+    feed(0x18, 900);
+    feed(0x80, 40);
+    const auto edge = feed(0, 12);
+    assert(fsm.state() == Fsm::ST_TRACK && edge.left == 420 && edge.right == -340);
+    feed(0);
+    assert(fsm.state() == Fsm::ST_LOST);
+    for (uint8_t mask : {0x80, 0x00, 0x10, 0x3c, 0x18, 0x81, 0xff, 0x01, 0x20}) {
+        feed(mask);
+        assert(fsm.state() == Fsm::ST_LOST && "one hit, split, broad stripe or implausible jump");
+    }
+    // +35 before loss, then +15 -> +5 moving across the bar in one control interval.
+    const auto neutral = feed(0x10);
+    assert(fsm.state() == Fsm::ST_TRACK && neutral.left == 0 && neutral.right == 0);
+    assert(fsm.tracker().lastErr() == 5);
+    const auto resumed = feed(0x10);
+    assert(resumed.left > resumed.right && resumed.right > 0);
+    feed(0x80, 40);
+    feed(0, 25);
+    feed(0x80);
+    assert(fsm.state() == Fsm::ST_LOST);
+    const auto same_edge = feed(0xc0);
+    assert(fsm.state() == Fsm::ST_TRACK && same_edge.left > 0 && same_edge.right < 0);
+    feed(0, 25);
+    feed(0x04);
+    const auto opposite = feed(0x02);
+    assert(fsm.state() == Fsm::ST_TRACK && opposite.left == 0 && opposite.right == 0);
+    assert(fsm.tracker().lastErr() == -25);
+}
+
+static void testLostStatistics() {
+    Fsm fsm;
+    Motor motor;
+    RunLog log;
+    fsm.reset();
+    motor.begin();
+    auto feed = [&](uint8_t mask, int ms) {
+        const auto line = analyzeMask(mask);
+        for (int i = 0; i < ms && !fsm.finished(); i += 5) {
+            mock_us += 5000;
+            const auto before = fsm.state();
+            fsm.update(line, IR_NO_TARGET, IR_NO_TARGET, CTRL_PERIOD_US * 1e-6f);
+            log.sample(before, fsm, line, motor, V_BASE_DEFAULT);
+        }
+    };
+    feed(0xff, 2000);
+    feed(0x18, 4500);
+    feed(0, 60); // no LOST
+    feed(0x18, 40);
+    feed(0, 100);  // LOST from 4665 to 4710
+    feed(0x18, 100);
+    feed(0, 200);  // LOST from 4865 to 5010
+    feed(0x18, 100);
+    feed(0xff, 30);
+    assert(fsm.finished());
+    log = RunLog{};
+    execCmd("get");
+    const auto& saved = Serial.frames[Serial.frames.size() - 2];
+    assert(saved.find("lost_ms=190 ") != std::string::npos);
+    assert(saved.find("lost_cnt=2 max_lost_ms=145 max_lost_at_ms=4865") != std::string::npos);
+    std::puts("PASS: moving sweep, single-frame rejection and persisted LOST statistics");
 }
 
 static void testShadowTracking() {
@@ -530,6 +602,7 @@ int main() {
     testFinishArmsAfterLeavingStart();
     testEdgeLineRecovery();
     testSearchWithJitter();
+    testMovingRecovery();
     testShadowTracking();
     const uint8_t center = 0x18;
     constexpr int cruise_pwm = static_cast<int>(V_BASE_DEFAULT * MOTOR_MAX_PWM + 0.5f);
@@ -680,7 +753,15 @@ int main() {
     g_run_log = RunLog{};
     execCmd("get");
     assert(Serial.frames[Serial.frames.size() - 2].find("# run1 START_TIMEOUT ") == 0);
+    assert(Serial.frames[Serial.frames.size() - 2].find("lost_cnt=0 max_lost_ms=0") != std::string::npos);
     assert(Serial.frames.back().find("# run2 FINISH ") == 0);
+    const auto& timeout = Serial.frames.back();
+    const auto stats = timeout.find("lost_cnt=1 max_lost_ms=");
+    assert(stats != std::string::npos);
+    unsigned longest = 0, total = 0;
+    assert(std::sscanf(timeout.c_str()+stats, "lost_cnt=1 max_lost_ms=%u", &longest) == 1);
+    assert(std::sscanf(timeout.c_str()+timeout.find("lost_ms="), "lost_ms=%u", &total) == 1);
+    assert(longest == total && longest >= LINE_FOLLOW_LOST_GIVEUP_MS);
 
     execCmd("start");
     advance(2300);
@@ -710,5 +791,6 @@ int main() {
     execCmd("test b 1001");
     advance(50);
     assert(!Serial2.moving && g_test_channel >= 4);
+    testLostStatistics();
     std::puts("PASS: five-channel auto-start, graded left/right turns, automatic finish stop, and latched stops");
 }

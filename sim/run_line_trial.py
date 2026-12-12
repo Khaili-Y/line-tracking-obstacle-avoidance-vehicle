@@ -107,9 +107,12 @@ def check_launch(binary, version):
     return rows
 
 
-def check_disturbance(binary, version):
+def check_disturbance(binary, version, large=False):
     rows = []
-    for offset, yaw in [(0, -12), (0, -10), (0, 10), (0, 12), (-15, 0), (15, 0), (-10, 0), (10, 0)]:
+    cases = [(0, -12), (0, -10), (0, 10), (0, 12), (-15, 0), (15, 0), (-10, 0), (10, 0)]
+    if large:
+        cases = [(0, -25), (0, 25)]
+    for offset, yaw in cases:
         for gain in GAINS:
             _, result = simulate(binary, "--disturb", gain, str(offset), str(yaw))
             # At t=4 s displace the moving car once. Observe six seconds, over four reported cycles.
@@ -122,13 +125,47 @@ def check_disturbance(binary, version):
             summary = result["summary"]
             rows.append(dict(version=version, offset_mm=offset, yaw_deg=yaw, right_gain=gain,
                              settle_s=settle, late_yaw_pp_deg=round(max(late)-min(late), 2),
-                             lost_count=summary["lost_count"], finish=summary["finish"]))
-    failures = [r for r in rows if r["settle_s"] > 1.5 or r["lost_count"] or not r["finish"]]
+                             lost_count=summary["lost_count"], lost_ms=round(1000 * summary["lost_s"]),
+                             finish=summary["finish"]))
+    # A 25-degree kick can take the entire line out of view. Require clean recovery, not a second search.
+    failures = [r for r in rows if r["settle_s"] > 1.5 or r["lost_count"] > int(large) or not r["finish"]]
     print(f"{version}: {len(rows)-len(failures)}/{len(rows)} disturbance cases settled, "
           f"max settle {max(r['settle_s'] for r in rows)} s, "
-          f"max late peak-to-peak yaw {max(r['late_yaw_pp_deg'] for r in rows)} deg")
+          f"max late peak-to-peak yaw {max(r['late_yaw_pp_deg'] for r in rows)} deg, "
+          f"LOST {sum(r['lost_ms'] for r in rows)} ms")
     if failures and version == "current":
         raise SystemExit(f"Disturbance failures: {failures}")
+    return rows
+
+
+def check_recovery(binary, version):
+    rows = []
+    for course, sign in (("l55", -1), ("r55", 1)):
+        for gain in GAINS:
+            for gap in (50, 55, 60, 80, 110, 130, 150, 180, 210, 230, 250, 270):
+                _, result = simulate(binary, "--gap", course, gain, str(gap))
+                trace, summary = result["trace"], result["summary"]
+                index = next((i for i in range(1, len(trace))
+                              if trace[i-1][6] == 5 and trace[i][6] == 3), None)
+                # Quantized opposite-side peak over the first 300 ms after reacquisition.
+                peak = None
+                if index is not None:
+                    peak = max([0] + [-sign * s[5] for s in trace[index:index+60] if s[4] and s[6] == 3])
+                rows.append(dict(version=version, course=course, right_gain=gain, gap_ms=gap,
+                                 lost_count=summary["lost_count"], lost_ms=round(summary["lost_s"]*1000),
+                                 return_ms=None if index is None else round(trace[index][0]*1000),
+                                 opposite_peak_mm=peak, finish=summary["finish"]))
+    for short in (True, False):
+        group = [r for r in rows if (r["gap_ms"] <= 60) == short]
+        failures = [r for r in group if not r["finish"] or r["lost_count"] != int(not short)
+                    or (not short and r["return_ms"] is None)]
+        peaks = [r["opposite_peak_mm"] for r in group if r["opposite_peak_mm"] is not None]
+        print(f"{version} {'brief gap' if short else 'sweep'}: {sum(r['finish'] for r in group):g}/"
+              f"{len(group)} finished, {sum(r['lost_count'] for r in group):g} searches, "
+              f"LOST {sum(r['lost_ms'] for r in group)} ms, "
+              f"mean opposite peak {sum(peaks)/len(peaks) if peaks else 0:.2f} mm")
+        if failures and version == "current":
+            raise SystemExit(f"Recovery failures: {failures}")
     return rows
 
 
@@ -142,6 +179,7 @@ def main():
                         help="Override the current firmware's simulated gains")
     parser.add_argument("--steady", action="store_true", help="Print and export steady UART PWM at eight offsets")
     parser.add_argument("--disturb", action="store_true", help="Check straight-line settling at firmware defaults")
+    parser.add_argument("--recovery", action="store_true", help="Check +/-25 deg settling and R55 dropout recovery")
     parser.add_argument("--launch", action="store_true", help="Check launch offsets and yaw at firmware defaults")
     parser.add_argument("--check", action="store_true", help="Require selected current default-speed runs to pass")
     args = parser.parse_args()
@@ -158,6 +196,7 @@ def main():
     steady_rows = []
     launch_rows = []
     disturbance_rows = []
+    recovery_rows = []
     with tempfile.TemporaryDirectory(prefix="line-trial-") as build:
         for version, source in sources.items():
             binary = Path(build) / (f"{version}.exe" if os.name == "nt" else version)
@@ -166,6 +205,9 @@ def main():
                 launch_rows.extend(check_launch(binary, version))
             if args.disturb:
                 disturbance_rows.extend(check_disturbance(binary, version))
+            if args.recovery:
+                disturbance_rows.extend(check_disturbance(binary, version, large=True))
+                recovery_rows.extend(check_recovery(binary, version))
             pd = args.pd if args.pd and version == "current" else ()
             if args.steady:
                 output = subprocess.check_output([binary, "--steady", *pd], text=True)
@@ -197,6 +239,11 @@ def main():
                     raise SystemExit(f"Current default-speed trial failed: {failures}")
 
     args.output.mkdir(parents=True, exist_ok=True)
+    if recovery_rows:
+        with (args.output / "急弯回线.csv").open("w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.DictWriter(file, recovery_rows[0].keys())
+            writer.writeheader()
+            writer.writerows(recovery_rows)
     if disturbance_rows:
         with (args.output / "直道扰动.csv").open("w", newline="", encoding="utf-8-sig") as file:
             writer = csv.DictWriter(file, disturbance_rows[0].keys())

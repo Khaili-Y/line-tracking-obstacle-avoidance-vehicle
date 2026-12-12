@@ -154,7 +154,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define START_CLEAR_TIMEOUT_MS 9000
 #define START_GAP_MS 550      // 离开横线后，允许短暂的白底间隙
 #define START_OBSTACLE_MS 100 // 过滤计时门等短脉冲，持续有障碍则暂停起步
-#define LOST_CONFIRM_MS 45
+#define LOST_CONFIRM_MS (LINE_FOLLOW_ONLY ? 60 : 45) // 超过该时长才进入 LOST，5 ms 周期下纯循迹第 65 ms 进入
 #define RACE_KEEP_TURN_MS 250  // 短暂丢线时延续最近一次窄线方向。
 #define LOST_REVERSE_MS (LINE_FOLLOW_ONLY ? 1450 : 900)
 #define LOST_GIVEUP_MS 9000
