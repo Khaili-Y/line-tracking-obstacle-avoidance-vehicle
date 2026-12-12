@@ -33,6 +33,7 @@ public:
 
     bool  finished()   const { return st_ == ST_FINISH || st_ == ST_START_TIMEOUT; }
     float runMs()      const { return run_ms_; }
+    bool  trackLimited() const { return track_limited_; } // 本拍因线位不可信而减速或暂停
 
 private:
     bool stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active);
@@ -63,9 +64,11 @@ private:
 
     float lost_ms_       = 0.0f;
     float lost_search_ms_= 0.0f;
+    bool search_reversed_ = false;
     float avoid_cd_ms_   = 0.0f;
     float last_pos_      = 0.0f;
     float uncertain_ms_  = 0.0f;
+    bool track_limited_ = false;
     float pending_pos_   = 0.0f;
     uint8_t pending_pos_frames_ = 0;
 

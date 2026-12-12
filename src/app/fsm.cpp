@@ -21,6 +21,7 @@ void Fsm::begin() {
     race_center_ms_ = 0.0f;
     finish_arm_narrow_ms_ = 0.0f;
     uncertain_ms_ = 0.0f;
+    track_limited_ = false;
     pending_pos_frames_ = 0;
 }
 
@@ -130,7 +131,11 @@ Fsm::Cmd Fsm::updateStart(const LineInfo& line, float dt) {
     const bool leaving_stripe = clear_ms_ < START_STRAIGHT_EXIT_MS;
     const bool confirm_narrow = LINE_FOLLOW_PROFILE ? line.active <= 3 : line.narrow;
     if (line.all_black || line.lost || (leaving_stripe && !confirm_narrow)) {
-        clear_ms_ = 0.0f;
+        // 纯循迹斜出带时，偶发白帧或主线旁的四路宽黑不应抹掉全部进度。
+        // 每个干扰帧扣两倍时间，连续 50 ms 即清空。重新压上起步带则立即清空。
+        const bool transient = LINE_FOLLOW_ONLY && clear_ms_ > 0.0f &&
+            (line.lost || lineIsSlightlyWide(line, last_pos_, GRAY_PITCH_MM));
+        clear_ms_ = transient ? fmaxf(0.0f, clear_ms_ - 2.0f * dtms) : 0.0f;
         trk_.reset();
         if (line.all_black) last_pos_ = 0.0f;
         if (!LINE_FOLLOW_PROFILE && line.lost && last_pos_ != 0.0f &&
@@ -156,10 +161,11 @@ Fsm::Cmd Fsm::updateStart(const LineInfo& line, float dt) {
 }
 
 Fsm::Cmd Fsm::trackLine(float pos_mm, float dt, float speed_scale) {
-    const float base = trk_.baseSpeed();
-    const bool waiting_for_straight = !LINE_FOLLOW_PROFILE && race_center_ms_ < RACE_ACCEL_CENTER_MS;
-    const float scale = waiting_for_straight && base > START_V_MAX ? START_V_MAX / base : 1.0f;
-    return trk_.step(pos_mm, 0.0f, scale * speed_scale, dt, true);
+    // 只有 esp32dev 的 35% → 70% 需要居中解锁，纯循迹从第一帧窄线就用设定基准。
+    if (!LINE_FOLLOW_PROFILE && race_center_ms_ < RACE_ACCEL_CENTER_MS && trk_.baseSpeed() > START_V_MAX) {
+        speed_scale *= START_V_MAX / trk_.baseSpeed();
+    }
+    return trk_.step(pos_mm, 0.0f, speed_scale, dt, true);
 }
 
 bool Fsm::acceptTrackPosition(const LineInfo& line, float& pos_mm) {
@@ -210,14 +216,15 @@ Fsm::Cmd Fsm::searchSteer(float dir, float v) {
 }
 
 Fsm::Cmd Fsm::searchLostLine(float dir) {
-    // 黑线从外侧消失时，先用短暂的对转减小找线半径。
+    // 从进入 LOST 起计时。外缘先以 ±370‰ 原地扫，随后 +380/-360‰ 微进。
     const bool pivot = LINE_FOLLOW_ONLY && fabsf(last_pos_) >= LINE_FOLLOW_LOST_EDGE_MM &&
-                       lost_ms_ + lost_search_ms_ <= LINE_FOLLOW_LOST_PIVOT_MS;
+                       lost_search_ms_ < LINE_FOLLOW_LOST_PIVOT_MS;
     return searchSteer(dir, pivot ? 0.0f : V_SEARCH);
 }
 
 Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
     float dtms = dt * 1000.0f;
+    track_limited_ = false;
 
     // 两侧持续同时触发时，在循迹、避障和搜索中都先停车。
     const bool ambiguous = !LINE_FOLLOW_ONLY && dL < RANGE_TRIGGER_MM && dR < RANGE_TRIGGER_MM &&
@@ -292,11 +299,13 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
                 lost_ms_ = 0.0f;
                 uncertain_ms_ += dtms;
                 if (lineIsSlightlyWide(line, last_pos_, GRAY_PITCH_MM)) {
+                    track_limited_ = true;
                     if (uncertain_ms_ >= LINE_FOLLOW_WIDE_GRACE_MS) return {0, 0};
                     return trackLine(last_pos_, dt, LINE_FOLLOW_WIDE_SPEED_SCALE);
                 }
+                track_limited_ = uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_SLOW_MS;
                 if (uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_STOP_MS) return {0, 0};
-                const float scale = uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_SLOW_MS ? 0.75f : 1.0f;
+                const float scale = track_limited_ ? 0.75f : 1.0f;
                 return trackLine(last_pos_, dt, scale);
             }
             uncertain_ms_ = 0.0f;
@@ -309,6 +318,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             if (lost_ms_ > (float)LOST_CONFIRM_MS) {
                 st_ = ST_LOST;
                 lost_search_ms_ = 0.0f;
+                search_reversed_ = false;
                 if (!LINE_FOLLOW_PROFILE && last_pos_ != 0.0f) return raceRecoverTurn();
                 return searchLostLine(last_pos_);
             }
@@ -406,7 +416,11 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt) {
             lost_ms_ + lost_search_ms_ < RACE_KEEP_TURN_MS) return raceRecoverTurn();
 
         float dir = (last_pos_ >= 0.0f) ? 1.0f : -1.0f;
-        if (lost_search_ms_ > (float)LOST_REVERSE_MS) dir = -dir;
+        // 给换向临界点出现的远侧窄线留两拍确认余量。换向后不再受新候选影响。
+        const bool confirming = LINE_FOLLOW_ONLY && pending_pos_frames_ != 0 &&
+            lost_search_ms_ <= LOST_REVERSE_MS + (LINE_FOLLOW_JUMP_CONFIRM_FRAMES - 1) * dtms;
+        if (lost_search_ms_ > (float)LOST_REVERSE_MS && !confirming) search_reversed_ = true;
+        if (search_reversed_) dir = -dir;
         return searchLostLine(dir);
     }
 

@@ -158,10 +158,11 @@ Path makeCourse(const std::string& name) {
         arc(path, heading, direction * pi / 2, 80.0);
         straight(path, heading, 55.0);
         arc(path, heading, -direction * pi / 2, 80.0);
-    } else if (name == "sr65" || name == "sl65") {
-        const double direction = name == "sr65" ? 1.0 : -1.0;
+    } else if (name == "sr65" || name == "sl65" || name == "sl130" || name == "sr130") {
+        const double direction = name[1] == 'r' ? 1.0 : -1.0;
         arc(path, heading, direction * pi / 2, 100.0);
-        arc(path, heading, -direction * pi / 2, 65.0);
+        const double degrees = (name == "sl130" || name == "sr130") ? 130.0 : 90.0;
+        arc(path, heading, -direction * degrees * pi / 180.0, 65.0);
     } else if (name != "straight") {
         const double direction = name[0] == 'r' ? 1.0 : -1.0;
         arc(path, heading, direction * pi / 2, std::stod(name.substr(1)));
@@ -235,7 +236,7 @@ struct Drive {
 
 void printSteadyPwm(float kp, float kd) {
     std::puts("error_mm,outside_pwm,inside_pwm,diff_pwm,mean_pwm");
-    for (const int error_mm : {10, 15, 20, 25, 30, 35}) {
+    for (const int error_mm : {5, 10, 15, 18, 20, 25, 30, 35}) {
         mock_us = 0;
         Tracker tracker;
         tracker.setGains(kp, kd);
@@ -260,10 +261,12 @@ void printSteadyPwm(float kp, float kd) {
     }
 }
 
-void run(const Path& path, double cruise, double rightGain, float kp, float kd, bool shadow) {
-    // The starting gray bar is centered on the start stripe and parallel to it.
-    double heading = std::atan2(path.startNormal.y, path.startNormal.x);
-    Point position = path.points.front() - forward(heading) * sensorLead;
+void run(const Path& path, double cruise, double rightGain, float kp, float kd, bool shadow,
+         double offsetMm = 0.0, double yawDeg = 0.0, bool disturb = false) {
+    // Offset the sensor bar along the stripe, then rotate the car about the bar center.
+    double heading = std::atan2(path.startNormal.y, path.startNormal.x) + (disturb ? 0.0 : yawDeg * pi / 180.0);
+    Point position = path.points.front() + right(path.startNormal) * (disturb ? 0.0 : offsetMm)
+                     - forward(heading) * sensorLead;
     Gray8 gray;
     gray.begin();
     Fsm fsm;
@@ -291,6 +294,11 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd, 
     std::puts("sample,t,x,y,heading,mask,pos,state,targetL,targetR,pwmL,pwmR,speedL,speedR");
     for (int step = 0; step * dt <= timeout; ++step) {
         mock_us = static_cast<uint64_t>(step) * CTRL_PERIOD_US;
+        if (disturb && step == 4000000 / CTRL_PERIOD_US) {
+            if (fsm.state() != Fsm::ST_TRACK) throw std::runtime_error("Not tracking at disturbance");
+            position.y += offsetMm;
+            heading += yawDeg * pi / 180.0;
+        }
         const Point direction = forward(heading);
         const Point bar = position + direction * sensorLead;
         const Hit sensorHit = path.nearest(bar, localEdge, 28);
@@ -348,10 +356,19 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd, 
 }
 
 int main(int argc, char** argv) {
+    if (argc == 5 && (std::string(argv[1]) == "--launch" || std::string(argv[1]) == "--disturb")) {
+        const bool disturb = std::string(argv[1]) == "--disturb";
+        Path path = makeCourse("straight");
+        if (disturb) straight(path, 0.0, 1800.0);
+        run(path, -1, std::stod(argv[2]), KP_DEFAULT, KD_DEFAULT, false,
+            std::stod(argv[3]), std::stod(argv[4]), disturb);
+        return 0;
+    }
     const bool steady = argc >= 2 && std::string(argv[1]) == "--steady";
     if (steady ? (argc != 2 && argc != 4) : (argc != 4 && argc != 6)) {
         std::fprintf(stderr, "usage: line_trial course cruise right-wheel-speed-gain [kp kd]\n"
-                             "       line_trial --steady [kp kd]\n");
+                             "       line_trial --steady [kp kd]\n"
+                             "       line_trial --launch|--disturb right-gain offset-mm yaw-deg\n");
         return 2;
     }
     try {

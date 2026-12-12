@@ -104,7 +104,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define AVOID_BASE_V_MAX (USE_ULTRASONIC ? US_CRUISE_MAX : 0.12f)
 
 // 丢线搜索基准与转向差速，保证在四驱地面阻力下能转得动。
-#define V_SEARCH ((LINE_FOLLOW_ONLY ? 75.0f : 100.0f) / MOTOR_MAX_PWM)
+#define V_SEARCH ((LINE_FOLLOW_ONLY ? 10.0f : 100.0f) / MOTOR_MAX_PWM)
 #define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.060f : (USE_ULTRASONIC ? 0.012f : 0.025f))
 #define RACE_D_FILTER_SEC 0.025f
 #define STEER_MAX 100
@@ -138,7 +138,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define AVOID_TIMEOUT_MS 5500
 #define AVOID_COOLDOWN_MS 450
 #define AVOID_RECOVER_CONFIRM_FRAMES 12  // 以 5 ms 控制周期连续确认约 60 ms
-#define SEARCH_STEER (LINE_FOLLOW_ONLY ? 275 : 250)
+#define SEARCH_STEER (LINE_FOLLOW_ONLY ? 370 : 250)
 
 // 比赛模式在启动命令后等两秒；纯循迹要求五路，超声版要求七路持续压黑两秒。
 #define ARM_WAIT_MS 2000
@@ -156,11 +156,11 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define START_OBSTACLE_MS 100 // 过滤计时门等短脉冲，持续有障碍则暂停起步
 #define LOST_CONFIRM_MS 45
 #define RACE_KEEP_TURN_MS 250  // 短暂丢线时延续最近一次窄线方向。
-#define LOST_REVERSE_MS 900
+#define LOST_REVERSE_MS (LINE_FOLLOW_ONLY ? 1450 : 900)
 #define LOST_GIVEUP_MS 9000
 
 #define LINE_FOLLOW_START_RETRY_MS 4000
-#define LINE_FOLLOW_LOST_GIVEUP_MS 1800
+#define LINE_FOLLOW_LOST_GIVEUP_MS (LINE_FOLLOW_ONLY ? 2800 : 1800)
 #define LINE_FOLLOW_FINISH_ARM_MS 2200  // 离开待起步状态后，暂不把宽黑区计入终点。
 #define LINE_FOLLOW_FINISH_NARROW_MS 100  // 等待结束后，在连续窄线上开放终点判定。
 

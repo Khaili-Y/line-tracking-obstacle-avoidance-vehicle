@@ -21,15 +21,21 @@ constexpr float LINE_FOLLOW_EDGE_FILTER_S = 0.015f;
 constexpr float LINE_FOLLOW_D_FILTER_S = 0.025f;
 constexpr float LINE_FOLLOW_D_LIMIT = 32.0f;
 constexpr float LINE_FOLLOW_COAST_DEMAND = 0.53f;
-constexpr float LINE_FOLLOW_TIGHT_COAST_DEMAND = 0.44f;
-constexpr float LINE_FOLLOW_REVERSE_ENTER = 0.46f;
-constexpr float LINE_FOLLOW_REVERSE_EXIT = 0.40f;
-constexpr float LINE_FOLLOW_REVERSE_START_MM = 15.0f;
+constexpr float LINE_FOLLOW_TIGHT_COAST_DEMAND = 0.37f;
+constexpr float LINE_FOLLOW_REVERSE_ENTER = 0.378f;
+constexpr float LINE_FOLLOW_REVERSE_EXIT = 0.33f;
+constexpr float LINE_FOLLOW_BOOST_START_MM = 12.5f;
+constexpr float LINE_FOLLOW_REVERSE_START_MM = 19.0f;
+constexpr float LINE_FOLLOW_REVERSE_FULL_MM = 20.0f;
+constexpr float LINE_FOLLOW_RETURN_MM = 22.0f;
+constexpr float LINE_FOLLOW_RETURN_MMPS = 60.0f;
+constexpr float LINE_FOLLOW_RETURN_STEER = 0.20f;  // 两轮均正转，抵消残余偏航
 constexpr float LINE_FOLLOW_REVERSE_CONFIRM_S = 0.015f;
 constexpr float LINE_FOLLOW_TIGHT_START_MM = 15.0f;
 constexpr float LINE_FOLLOW_TIGHT_FULL_MM = 30.0f;
-constexpr float LINE_FOLLOW_INNER_REVERSE_MAX = 0.60f;
-constexpr float LINE_FOLLOW_OUTSIDE_CAP = 385.0f;
+constexpr float LINE_FOLLOW_OUTSIDE_CAP = 420.0f;
+constexpr float LINE_FOLLOW_REVERSE_KNEE = 0.225f;  // 超过滑行门槛的转向需求，约对应 20 mm
+constexpr float LINE_FOLLOW_REVERSE_TAIL = 0.45f;   // 从 20 mm 到满偏的剩余需求
 #endif
 
 void Tracker::reset() {
@@ -79,52 +85,73 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
         race_rate_ += dt / (LINE_FOLLOW_D_FILTER_S + dt) * (de - race_rate_);
         const float pd = pd_.step(measured, race_rate_, LINE_FOLLOW_D_LIMIT);
         const float position = fabsf(measured);
-        const float edge = clampf((position - 10.0f) / 17.5f, 0.0f, 1.0f);
+        // 12.5 mm 以后逐渐引入位置补偿，20 mm 以上沿用原急弯曲线。
+        const float boost_blend = clampf((position - LINE_FOLLOW_BOOST_START_MM) /
+            (LINE_FOLLOW_REVERSE_FULL_MM - LINE_FOLLOW_BOOST_START_MM), 0.0f, 1.0f);
+        const float edge = clampf((position - 10.0f) / 17.5f, 0.0f, 1.0f) * boost_blend;
         const float tight = clampf((position - LINE_FOLLOW_TIGHT_START_MM) /
                                    (LINE_FOLLOW_TIGHT_FULL_MM - LINE_FOLLOW_TIGHT_START_MM), 0.0f, 1.0f);
         const float turn_limit = 1.0f + 0.12f * tight;
         const float position_boost = 0.48f * edge + 0.10f * tight * tight;
-        const float turn = clampf(pd / STEER_MAX + copysignf(position_boost, measured), -turn_limit, turn_limit);
+        float turn = clampf(pd / STEER_MAX + copysignf(position_boost, measured), -turn_limit, turn_limit);
+        // 同侧偏差快速缩小时提前卸舵，最多给一小段反向差速。越线换侧后不再沿用。
+        if (same_side && position >= 10.0f && position < LINE_FOLLOW_TIGHT_START_MM && measured * race_rate_ < 0.0f) {
+            const float release = clampf((fabsf(race_rate_) - 5.0f) / 50.0f, 0.0f, 1.0f);
+            turn += (-copysignf(LINE_FOLLOW_RETURN_STEER, measured) - turn) * release;
+        }
         const float settled = same_side_s_ / LINE_FOLLOW_CONFIRM_S;
         // 小偏差仍确认方向。S 弯换向后探头一旦检测到大偏差，立即使用完整差速。
-        const float transient = fabsf(e) < 10.0f ? (1.0f - settled) : 0.0f;
+        const float transient = fabsf(e) < LINE_FOLLOW_TIGHT_START_MM ? (1.0f - settled) : 0.0f;
         const float demand = fmaxf(fabsf(turn) - LINE_FOLLOW_STEER_DEADBAND, 0.0f) *
                              (1.0f - LINE_FOLLOW_TRANSIENT_STEER_REDUCTION * transient);
         const float steer = demand + LINE_FOLLOW_STEER_DEADBAND;
-        const float bend = clampf((position - 10.0f) / 6.0f, 0.0f, 1.0f);
+        const float bend = clampf((position - 10.0f) / (LINE_FOLLOW_TIGHT_START_MM - 10.0f), 0.0f, 1.0f);
         const float coast_demand = LINE_FOLLOW_COAST_DEMAND -
                                    (LINE_FOLLOW_COAST_DEMAND - LINE_FOLLOW_TIGHT_COAST_DEMAND) * bend;
+        // 即使 D 项遇到跳变，15 mm 以内也保留正转。到 17 mm 才允许滑行。
+        const float max_drop = 0.75f + 0.25f * clampf((position - LINE_FOLLOW_TIGHT_START_MM) / 2.0f,
+                                                     0.0f, 1.0f);
         const float forward_drop = clampf(demand / (coast_demand - LINE_FOLLOW_STEER_DEADBAND),
-                                          0.0f, 1.0f);
+                                          0.0f, max_drop);
         // 靠近中心沿用原来的减速斜率，在进入内轮零档前平滑收敛。
         const float gentle = forward_drop + 0.30f * forward_drop * (1.0f - forward_drop);
-        if (!same_side || measured * turn <= 0.0f || steer < LINE_FOLLOW_REVERSE_EXIT ||
-            position < LINE_FOLLOW_REVERSE_START_MM - 1.0f) {
+        // 外缘滤波可能仍停在大偏差，用当拍探头位置提前解除反转，并阻止本拍重入。
+        const bool returning = same_side && fabsf(e) < LINE_FOLLOW_RETURN_MM &&
+            ((e * de < 0.0f && fabsf(de) >= LINE_FOLLOW_RETURN_MMPS) ||
+             (e * race_rate_ < 0.0f && fabsf(race_rate_) >= LINE_FOLLOW_RETURN_MMPS));
+        const bool can_reverse = !returning && position > LINE_FOLLOW_REVERSE_START_MM && measured * turn > 0.0f;
+        if (!same_side || !can_reverse || steer < LINE_FOLLOW_REVERSE_EXIT) {
             reverse_confirm_s_ = 0.0f;
             inner_reversing_ = false;
         }
         if (!inner_reversing_) {
-            if (measured * turn > 0.0f && steer >= LINE_FOLLOW_REVERSE_ENTER &&
-                position >= LINE_FOLLOW_REVERSE_START_MM) {
+            if (can_reverse && steer >= LINE_FOLLOW_REVERSE_ENTER) {
                 reverse_confirm_s_ += dt;
-                const bool sharp_entry = position >= 25.0f || (!same_side && position >= 18.0f);
+                const bool sharp_entry = position >= 25.0f || (!same_side && position >= LINE_FOLLOW_REVERSE_FULL_MM);
                 inner_reversing_ = sharp_entry || reverse_confirm_s_ >= LINE_FOLLOW_REVERSE_CONFIRM_S;
             } else {
                 reverse_confirm_s_ = 0.0f;
             }
         }
+        // 19～20 mm 渐开反转，20 mm 恢复原有反转幅度。
+        const float reverse_blend = clampf((position - LINE_FOLLOW_REVERSE_START_MM) /
+            (LINE_FOLLOW_REVERSE_FULL_MM - LINE_FOLLOW_REVERSE_START_MM), 0.0f, 1.0f);
+        const float reverse_demand = steer - coast_demand;
         const float reverse = inner_reversing_
-            ? clampf((steer - coast_demand) / 0.60f, 0.0f, 1.0f) : 0.0f;
+            ? 0.90f * clampf(reverse_demand / LINE_FOLLOW_REVERSE_KNEE, 0.0f, 1.0f)
+            + 0.10f * clampf((reverse_demand - LINE_FOLLOW_REVERSE_KNEE) / LINE_FOLLOW_REVERSE_TAIL,
+                             0.0f, 1.0f) : 0.0f;
 
-        // 急弯用内轮收紧差速，外轮只保留缓弯分配并逐步限速。
-        const float outside_request = drive * (1.0f + 0.12f * gentle);
-        const float cap_blend = clampf((position - 10.0f) / (LINE_FOLLOW_TIGHT_START_MM - 10.0f), 0.0f, 1.0f);
-        const float outside = outside_request - cap_blend * fmaxf(outside_request - LINE_FOLLOW_OUTSIDE_CAP, 0.0f);
+        // 先收内轮，确认反转后再给外轮增扭。满偏默认 +420/-340，均值 +40‰。
+        const float outside_request = drive * (1.0f + 0.12f * gentle + 0.115f * tight * reverse * reverse_blend);
+        const float outside = outside_request - bend * fmaxf(outside_request - LINE_FOLLOW_OUTSIDE_CAP, 0.0f);
         const int16_t outside_pwm = clamp_i16(lroundf(outside), 0, MOTOR_MAX_PWM);
-        const float inside_ratio = 1.0f - gentle - LINE_FOLLOW_INNER_REVERSE_MAX * reverse;
+        const float inside_ratio = 1.0f - gentle - reverse;
         const float inside = fabsf(inside_ratio) <= 0.025f ? 0.0f : drive * inside_ratio;
-        const int16_t min_inside = static_cast<int16_t>(lroundf((0.50f - 0.18f * tight) * drive)) - outside_pwm;
-        const int16_t limited_inside = clamp_i16(lroundf(inside), min_inside, MOTOR_MAX_PWM);
+        const float min_sum = fminf(0.50f * drive, 80.0f);
+        const int16_t min_inside = static_cast<int16_t>(lroundf(min_sum)) - outside_pwm;
+        int16_t limited_inside = clamp_i16(lroundf(inside), min_inside, MOTOR_MAX_PWM);
+        if (limited_inside < 0) limited_inside = static_cast<int16_t>(lroundf(limited_inside * reverse_blend));
         return turn >= 0.0f ? Cmd{outside_pwm, limited_inside} : Cmd{limited_inside, outside_pwm};
     }
 #endif

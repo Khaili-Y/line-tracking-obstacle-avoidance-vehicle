@@ -10,6 +10,10 @@
 #include "bsp/battery.h"
 #include "algo/line_pos.h"
 #include "app/fsm.h"
+#if LINE_FOLLOW_ONLY
+#include "app/run_log.h"
+static RunLog g_run_log;
+#endif
 
 static Gray8       g_gray;
 static RangeSensor g_range;
@@ -157,6 +161,9 @@ static void execCmd(const char* s) {
                       g_batt.volts(), g_batt.compScale());
         Serial.printf("# motor_tx=%d motor_rx=%d motor_baud=%d\n",
                       PIN_MOTOR_TX, PIN_MOTOR_RX, MOTOR_UART_BAUD);
+#if LINE_FOLLOW_ONLY
+        if (g_paused || g_fsm.finished() || g_fsm.state() == Fsm::ST_ARM) RunLog::print();
+#endif
 #if DEBUG_CMDS
     } else if (!strncmp(s, "test ", 5)) {
         char channel, extra;
@@ -397,7 +404,7 @@ void loop() {
     g_range.poll();
 #endif
 
-    /* 等待期闪灯，提示还没开始跑 */
+    /* GPIO2 只在 ARM 每 120 ms 翻转。扩展板的 LED3/LED4 直接指示电源。 */
     if (g_paused) {
         digitalWrite(PIN_LED, LOW);
     } else if (g_fsm.state() == Fsm::ST_ARM) {
@@ -441,6 +448,9 @@ void loop() {
     } else if (g_paused || g_fsm.finished()) {
         g_motor.brake();
     } else {
+#if LINE_FOLLOW_ONLY
+        const auto before = g_fsm.state();
+#endif
         const Fsm::Cmd cmd = g_fsm.update(line, dL, dR, dt);
         int16_t l = cmd.left;
         int16_t r = cmd.right;
@@ -456,6 +466,9 @@ void loop() {
         const auto state = g_fsm.state();
         const bool compensate_deadzone = LINE_FOLLOW_ONLY && (state == Fsm::ST_TRACK || state == Fsm::ST_LOST);
         g_motor.set(l, r, compensate_deadzone);
+#if LINE_FOLLOW_ONLY
+        g_run_log.sample(before, g_fsm, line, g_motor, g_v);
+#endif
     }
 
     /* --- 遥测 --- */

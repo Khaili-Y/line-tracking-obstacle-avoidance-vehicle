@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -28,6 +29,8 @@ TIGHT_COURSES = {
     "sr80": "连续急弯 · 先右 R80 mm",
     "sl65": "连续反向弯 · 先左 R100 / R65 mm",
     "sr65": "连续反向弯 · 先右 R100 / R65 mm",
+    "sl130": "先左 90° 接急右 130° · R100 / R65 mm",
+    "sr130": "先右 90° 接急左 130° · R100 / R65 mm",
 }
 SHALLOW_COURSES = {
     "shallowl": "浅左弯 · 30° / R320 mm",
@@ -51,8 +54,8 @@ def compile_trial(source, binary):
     subprocess.run(command, cwd=PROJECT, check=True)
 
 
-def simulate(binary, course, speed, gain, pd=()):
-    output = subprocess.check_output([binary, course, speed, gain, *pd], text=True)
+def simulate(binary, *arguments):
+    output = subprocess.check_output([binary, *arguments], text=True)
     trace = []
     path = []
     for kind, *values in csv.reader(output.splitlines()):
@@ -69,6 +72,66 @@ def simulate(binary, course, speed, gain, pd=()):
     return {"path": path, "stripes": stripes}, {"trace": trace, "summary": summary}
 
 
+def check_launch(binary, version):
+    rows = []
+    for offset in (-10, 0, 10):
+        for yaw in (-12, -6, 0, 6, 12):
+            for gain in GAINS:
+                _, result = simulate(binary, "--launch", gain, str(offset), str(yaw))
+                summary = result["summary"]
+                # Sample columns: t,x,y,heading,mask,pos,state,targetL,targetR,pwmL,pwmR,...
+                trace = result["trace"]
+                start = next((s[0] for s in trace if s[6] == 2), None)
+                track = next((s[0] for s in trace if s[6] == 3), None)
+                cruising = None
+                for s in trace:
+                    if s[6] != 3 or min(s[9:11]) < 320:
+                        cruising = None
+                    elif cruising is None:
+                        cruising = s[0]
+                    elif s[0] - cruising >= 0.1:
+                        break
+                else:
+                    cruising = None
+                if (start is None or track is None or cruising is None or track - start > 1.0
+                        or cruising - start > 1.5 or summary["base"] != 0.34
+                        or not summary["finish"] or summary["lost_count"]):
+                    raise SystemExit(f"{version} skewed launch failed: {offset=} {yaw=} {gain=} "
+                                     f"{start=} {track=} {cruising=} {summary=}")
+                rows.append(dict(version=version, offset_mm=offset, yaw_deg=yaw, right_gain=gain,
+                                 track_ms=round(1000 * (track - start)),
+                                 cruise_ms=round(1000 * (cruising - start)), finish_s=summary["finish_s"]))
+    print(f"{version}: {len(rows)} skewed launch checks passed; "
+          f"max TRACK {max(r['track_ms'] for r in rows)} ms, "
+          f"max cruise {max(r['cruise_ms'] for r in rows)} ms")
+    return rows
+
+
+def check_disturbance(binary, version):
+    rows = []
+    for offset, yaw in [(0, -12), (0, -10), (0, 10), (0, 12), (-15, 0), (15, 0), (-10, 0), (10, 0)]:
+        for gain in GAINS:
+            _, result = simulate(binary, "--disturb", gain, str(offset), str(yaw))
+            # At t=4 s displace the moving car once. Observe six seconds, over four reported cycles.
+            window = [s for s in result["trace"] if 4 <= s[0] <= 10]
+            late = [math.degrees(s[3]) for s in window if s[0] >= 6]
+            if not late or window[-1][0] < 10:
+                raise SystemExit(f"Incomplete disturbance trace: {version} {offset=} {yaw=} {gain=}")
+            outside = [s[0] for s in window if abs(math.degrees(s[3])) > 5 or abs(s[5]) > 10 or s[6] != 3]
+            settle = round(max(outside) - 4 + window[1][0] - window[0][0], 3) if outside else 0.0
+            summary = result["summary"]
+            rows.append(dict(version=version, offset_mm=offset, yaw_deg=yaw, right_gain=gain,
+                             settle_s=settle, late_yaw_pp_deg=round(max(late)-min(late), 2),
+                             lost_count=summary["lost_count"], finish=summary["finish"]))
+    failures = [r for r in rows if r["settle_s"] > 1.5 or r["lost_count"] or not r["finish"]]
+    print(f"{version}: {len(rows)-len(failures)}/{len(rows)} disturbance cases settled, "
+          f"max settle {max(r['settle_s'] for r in rows)} s, "
+          f"max late peak-to-peak yaw {max(r['late_yaw_pp_deg'] for r in rows)} deg")
+    if failures and version == "current":
+        raise SystemExit(f"Disturbance failures: {failures}")
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=PROJECT / ".pio" / "line-trial")
@@ -77,7 +140,9 @@ def main():
     parser.add_argument("--shallow", action="store_true", help="Include shallow bends and shallow S bends")
     parser.add_argument("--pd", nargs=2, metavar=("KP", "KD"),
                         help="Override the current firmware's simulated gains")
-    parser.add_argument("--steady", action="store_true", help="Print and export steady UART PWM at six offsets")
+    parser.add_argument("--steady", action="store_true", help="Print and export steady UART PWM at eight offsets")
+    parser.add_argument("--disturb", action="store_true", help="Check straight-line settling at firmware defaults")
+    parser.add_argument("--launch", action="store_true", help="Check launch offsets and yaw at firmware defaults")
     parser.add_argument("--check", action="store_true", help="Require selected current default-speed runs to pass")
     args = parser.parse_args()
     courses = COURSES.copy()
@@ -91,10 +156,16 @@ def main():
 
     data = {"labels": courses, "speeds": SPEEDS, "gains": GAINS, "paths": {}, "runs": {}}
     steady_rows = []
+    launch_rows = []
+    disturbance_rows = []
     with tempfile.TemporaryDirectory(prefix="line-trial-") as build:
         for version, source in sources.items():
             binary = Path(build) / (f"{version}.exe" if os.name == "nt" else version)
             compile_trial(source, binary)
+            if args.launch:
+                launch_rows.extend(check_launch(binary, version))
+            if args.disturb:
+                disturbance_rows.extend(check_disturbance(binary, version))
             pd = args.pd if args.pd and version == "current" else ()
             if args.steady:
                 output = subprocess.check_output([binary, "--steady", *pd], text=True)
@@ -104,13 +175,13 @@ def main():
             for course in courses:
                 for speed in SPEEDS:
                     for gain in GAINS:
-                        path, result = simulate(binary, course, speed, gain, pd)
+                        path, result = simulate(binary, course, speed, gain, *pd)
                         data["paths"][course] = path
                         version_runs[course, speed, gain] = result
             verified = []
             for course in courses:
                 for gain in GAINS:
-                    _, result = simulate(binary, course, "-1", gain, pd)
+                    _, result = simulate(binary, course, "-1", gain, *pd)
                     verified.append((course, gain, result["summary"]))
             defaults = {result["base"] for _, _, result in verified}
             assert len(defaults) == 1, defaults
@@ -126,6 +197,16 @@ def main():
                     raise SystemExit(f"Current default-speed trial failed: {failures}")
 
     args.output.mkdir(parents=True, exist_ok=True)
+    if disturbance_rows:
+        with (args.output / "直道扰动.csv").open("w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.DictWriter(file, disturbance_rows[0].keys())
+            writer.writeheader()
+            writer.writerows(disturbance_rows)
+    if launch_rows:
+        with (args.output / "偏斜发车.csv").open("w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.DictWriter(file, launch_rows[0].keys())
+            writer.writeheader()
+            writer.writerows(launch_rows)
     if steady_rows:
         with (args.output / "稳态PWM.csv").open("w", newline="", encoding="utf-8-sig") as file:
             writer = csv.DictWriter(file, steady_rows[0].keys())
