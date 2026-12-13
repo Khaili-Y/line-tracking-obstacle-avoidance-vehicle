@@ -563,6 +563,35 @@ static void testMovingRecovery() {
     assert(fsm.tracker().lastErr() == -25);
 }
 
+static std::string getLog() {
+    Serial.frames.clear();
+    execCmd("get");
+    std::string text;
+    for (const auto& frame : Serial.frames) text += frame;
+    return text;
+}
+
+static std::string logRow(const std::string& text, const char* prefix) {
+    const auto pos = text.find(prefix);
+    assert(pos != std::string::npos);
+    return text.substr(pos, text.find('\n', pos) - pos);
+}
+
+static void testLegacyLog() {
+    // C's two 56-byte summaries. No event data exists for these runs.
+    uint32_t old[28]{};
+    old[0] = 31741;
+    old[14] = 31652;
+    Preferences prefs;
+    prefs.begin("line-log", false);
+    prefs.putBytes("runs2", old, sizeof(old));
+    prefs.end();
+    const auto text = getLog();
+    assert(text.find("# run1 FINISH ms=31741 ") != std::string::npos);
+    assert(text.find("# run2 FINISH ms=31652 ") != std::string::npos);
+    assert(text.find("# idx,") == std::string::npos);
+}
+
 static void testLostStatistics() {
     Fsm fsm;
     Motor motor;
@@ -574,8 +603,12 @@ static void testLostStatistics() {
         for (int i = 0; i < ms && !fsm.finished(); i += 5) {
             mock_us += 5000;
             const auto before = fsm.state();
-            fsm.update(line, IR_NO_TARGET, IR_NO_TARGET, CTRL_PERIOD_US * 1e-6f);
+            const auto cmd = fsm.update(line, IR_NO_TARGET, IR_NO_TARGET, CTRL_PERIOD_US * 1e-6f);
+            motor.set(cmd.left, cmd.right, fsm.state() == Fsm::ST_TRACK || fsm.state() == Fsm::ST_LOST);
+            const auto writes = mockBlobWrites();
             log.sample(before, fsm, line, motor, V_BASE_DEFAULT);
+            assert(mockBlobWrites() == writes + (fsm.finished() ? 1 : 0));
+            if (fsm.finished()) assert(!Serial2.moving);
         }
     };
     feed(0xff, 2000);
@@ -589,10 +622,75 @@ static void testLostStatistics() {
     feed(0xff, 30);
     assert(fsm.finished());
     log = RunLog{};
-    execCmd("get");
-    const auto& saved = Serial.frames[Serial.frames.size() - 2];
+    const auto text = getLog();
+    const auto saved = logRow(text, "# run1 ");
     assert(saved.find("lost_ms=190 ") != std::string::npos);
     assert(saved.find("lost_cnt=2 max_lost_ms=145 max_lost_at_ms=4865") != std::string::npos);
+    assert(text.find("# idx,t_ms,dur_ms,last_pos,rec_pos,pre_l,pre_r,dir\n"
+                     "# 1,4665,45,0.0,0.0,340,340,+1\n# 2,4865,145,0.0,0.0,340,340,+1\n") != std::string::npos);
+    assert(text.find("diff_flips=0 near_flips=0 zero_five=0") != std::string::npos);
+
+    fsm.reset();
+    feed(0xff, 2000);
+    feed(0x18, 3000);
+    feed(0x10, 200);
+    feed(0x18, 200);
+    feed(0x08, 200);
+    feed(0x0c, 100);
+    feed(0x04, 100);
+    feed(0x01, 300);
+    feed(0x80, 5); // rejected jump just before the white gap
+    feed(0, 65);
+    feed(0x20, 5);
+    feed(0x10, 5);
+    assert(fsm.state() == Fsm::ST_TRACK);
+    for (int i = 1; i < 50; ++i) {
+        feed(0x18, 100);
+        feed(0, 65);
+        feed(0x18, 10);
+    }
+    feed(0xff, 30);
+    assert(fsm.finished());
+    log = RunLog{};
+    const auto detail = getLog();
+    assert(logRow(detail, "# run1 ").find("lost_cnt=50 ") != std::string::npos);
+    assert(logRow(detail, "# run2 ").find("lost_cnt=2 ") != std::string::npos);
+    assert(detail.find("# lost_events run=1 count=48 dropped=2") != std::string::npos);
+    assert(detail.find("# 1,4170,10,-35.0,5.0,-340,420,-1\n") != std::string::npos);
+    assert(detail.find("# 48,") != std::string::npos && detail.find("# 49,") == std::string::npos);
+    assert(detail.find("# 1,4665,") == std::string::npos);
+    unsigned track, flips, near, transitions;
+    double bins[6];
+    const auto stats = logRow(detail, "# track1 ");
+    assert(std::sscanf(stats.c_str(), "# track1 track_ms=%u diff_flips=%u near_flips=%u zero_five=%u "
+                       "pos_pct[0,5,10,15,>=20,unknown]=%lf,%lf,%lf,%lf,%lf,%lf",
+                       &track, &flips, &near, &transitions, &bins[0], &bins[1], &bins[2],
+                       &bins[3], &bins[4], &bins[5]) == 10);
+    assert(flips >= near && near > 0 && transitions >= 3);
+    double sum = 0;
+    for (double pct : bins) { assert(pct > 0); sum += pct; }
+    assert(fabs(sum - 100) < 0.04);
+    assert(fabs(bins[5] * track / 100 - 3010) < 1);
+    std::printf("%s\n", stats.c_str());
+
+    // The final TRACK tick falls between UART transmissions while the inner wheel ramps down.
+    fsm.reset();
+    motor.begin();
+    feed(0xff, 2000);
+    feed(0x18, 3000);
+    feed(0x03, 15);
+    feed(0, 60);
+    assert(fsm.state() == Fsm::ST_TRACK && motor.lastLeft() != motor.sentLeft());
+    const int left = motor.sentLeft(), right = motor.sentRight();
+    feed(0, 5);
+    assert(fsm.state() == Fsm::ST_LOST && motor.sentLeft() != left);
+    feed(0x18, 50);
+    feed(0xff, 30);
+    assert(fsm.finished());
+    const auto last = getLog();
+    assert(last.find("# 1,3080,10,-30.0,0.0," + std::to_string(left) + "," +
+                     std::to_string(right) + ",-1\n") != std::string::npos);
+    assert(last.find("# 2,") == std::string::npos);
     std::puts("PASS: moving sweep, single-frame rejection and persisted LOST statistics");
 }
 
@@ -633,6 +731,7 @@ static void testShadowTracking() {
 }
 
 int main() {
+    testLegacyLog();
     testSkewedLaunch();
     testEdgePairRejectsOppositeSingleton();
     testSharpTurnDifferential();
@@ -763,8 +862,10 @@ int main() {
     assert(!Serial2.moving && "the car must stay stopped on the all-black finish stripe");
     assert(mock_gpio[PIN_LED] == HIGH);
     g_run_log = RunLog{};  // Discard RAM before querying the saved run.
-    execCmd("get");
-    const auto first = Serial.frames.back();
+    const auto history = getLog();
+    const auto first = logRow(history, "# run1 ");
+    assert(history.find("# run2 FINISH ms=31741 ") != std::string::npos);
+    assert(history.find("# track2 ") == std::string::npos);
     assert(first.find("# run1 FINISH ") == 0 && first.find("base_pwm=340 ") != std::string::npos);
     assert(first.find("cruise_ms=0 ") == std::string::npos && first.find("near_n=0 ") == std::string::npos);
     mock_gray = center;
@@ -785,6 +886,7 @@ int main() {
     mock_gray = 0xff;
     advance(2500);
     assert(!Serial2.moving && "all black must not restart a run after a line-loss stop");
+    assert(getLog().find(",NA,") != std::string::npos);
 
     execCmd("start");
     advance(2300);
@@ -794,11 +896,13 @@ int main() {
     advance(1000);
     assert(!Serial2.moving && "remaining on a black surface after starting must time out after the retry window");
     g_run_log = RunLog{};
-    execCmd("get");
-    assert(Serial.frames[Serial.frames.size() - 2].find("# run1 START_TIMEOUT ") == 0);
-    assert(Serial.frames[Serial.frames.size() - 2].find("lost_cnt=0 max_lost_ms=0") != std::string::npos);
-    assert(Serial.frames.back().find("# run2 FINISH ") == 0);
-    const auto& timeout = Serial.frames.back();
+    const auto timeout_log = getLog();
+    const auto newest = logRow(timeout_log, "# run1 ");
+    assert(newest.find("# run1 START_TIMEOUT ") == 0);
+    assert(newest.find("lost_cnt=0 max_lost_ms=0") != std::string::npos);
+    assert(timeout_log.find("# lost_events run=1 count=0 dropped=0") != std::string::npos);
+    assert(timeout_log.find(",NA,") == std::string::npos);
+    const auto timeout = logRow(timeout_log, "# run2 FINISH ");
     const auto stats = timeout.find("lost_cnt=1 max_lost_ms=");
     assert(stats != std::string::npos);
     unsigned longest = 0, total = 0;

@@ -11,6 +11,10 @@ inline std::map<std::string, std::map<std::string, uint32_t>>& mockNvs() {
     return values;
 }
 
+inline unsigned& mockBlobWrites() {
+    static unsigned count = 0;
+    return count;
+}
 class Preferences {
 public:
     bool begin(const char* name, bool readOnly = false) {
@@ -39,6 +43,7 @@ public:
     }
     size_t putBytes(const char* key, const void* buffer, size_t size) {
         if (read_only_) return 0;
+        ++mockBlobWrites();
         blobs()[name_ + "/" + key].assign(static_cast<const char*>(buffer), size);
         return size;
     }

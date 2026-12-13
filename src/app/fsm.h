@@ -33,6 +33,7 @@ public:
 
     bool  finished()   const { return st_ == ST_FINISH || st_ == ST_START_TIMEOUT; }
     float runMs()      const { return run_ms_; }
+    float lastTrackPosition() const { return last_pos_; } // 日志只读，保留 FSM 确认过的线位
     bool  trackLimited() const { return track_limited_; } // 本拍因线位不可信而减速或暂停
 
 private:

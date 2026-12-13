@@ -10,6 +10,10 @@
 #include "app/fsm.h"
 #include "bsp/gray8.h"
 #include "bsp/motor.h"
+#if __has_include("app/run_log.h")
+#include "app/run_log.h"
+#define TRIAL_RUN_LOG 1
+#endif
 
 static_assert(LINE_FOLLOW_ONLY, "The driving trial must use pure line following");
 
@@ -336,6 +340,9 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd, 
     int lostEpisodes = 0;
     int gapStart = -1;
     Fsm::State previousState = Fsm::ST_ARM;
+#if TRIAL_RUN_LOG
+    RunLog log;
+#endif
     const double timeout = std::max(35.0, path.progress.back() / 160.0 + 12.0);
 
     std::puts("path,x,y");
@@ -373,6 +380,11 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd, 
         motor.set(cmd.left, cmd.right, state == Fsm::ST_TRACK || state == Fsm::ST_LOST);
 #else
         motor.set(cmd.left, cmd.right);
+#endif
+#if TRIAL_RUN_LOG
+        // Firmware stops sampling once parked. Older comparison snapshots may predate RunLog.
+        if (previousState != Fsm::ST_FINISH && previousState != Fsm::ST_START_TIMEOUT)
+            log.sample(previousState, fsm, line, motor, fsm.tracker().baseSpeed());
 #endif
         drive.acceptSerialFrame();
         if (fsm.state() == Fsm::ST_AVOID) throw std::runtime_error("Avoidance was enabled");

@@ -21,6 +21,9 @@ public:
 
     int16_t lastLeft()  const { return pwm_l_; }
     int16_t lastRight() const { return pwm_r_; }
+    // 最近一次实际发给驱动板的左右指令，与尚未到发帧时间的 PWM 区分。
+    int16_t sentLeft()  const { return sent_l_; }
+    int16_t sentRight() const { return sent_r_; }
     float   trimLeft()  const { return trim_l_; }
     float   trimRight() const { return trim_r_; }
     uint32_t frames()   const { return frames_; }   // 已发出的帧数，用来判断链路有没有在发
