@@ -14,12 +14,13 @@ constexpr float TIGHT_REVERSE_RAMP_BOOST = 0.60f;
 #endif
 
 #if LINE_FOLLOW_ONLY
-constexpr float LINE_FOLLOW_STEER_DEADBAND = 0.053f;
+constexpr float LINE_FOLLOW_STEER_DEADBAND = 0.025f;
 constexpr float LINE_FOLLOW_CONFIRM_S = 0.045f;
 constexpr float LINE_FOLLOW_TRANSIENT_STEER_REDUCTION = 0.55f;
 constexpr float LINE_FOLLOW_EDGE_FILTER_S = 0.015f;
-constexpr float LINE_FOLLOW_D_FILTER_S = 0.025f;
-constexpr float LINE_FOLLOW_D_LIMIT = 32.0f;
+constexpr float LINE_FOLLOW_D_FILTER_S = 0.022f;
+constexpr float LINE_FOLLOW_D_LIMIT = 40.0f;
+constexpr float LINE_FOLLOW_CENTER_RATE_MAX = 300.0f; // mm/s，限制中心探头量化跳变
 constexpr float LINE_FOLLOW_COAST_DEMAND = 0.53f;
 constexpr float LINE_FOLLOW_TIGHT_COAST_DEMAND = 0.37f;
 constexpr float LINE_FOLLOW_REVERSE_ENTER = 0.378f;
@@ -28,8 +29,7 @@ constexpr float LINE_FOLLOW_BOOST_START_MM = 12.5f;
 constexpr float LINE_FOLLOW_REVERSE_START_MM = 19.0f;
 constexpr float LINE_FOLLOW_REVERSE_FULL_MM = 20.0f;
 constexpr float LINE_FOLLOW_RETURN_MM = 22.0f;
-constexpr float LINE_FOLLOW_RETURN_MMPS = 60.0f;
-constexpr float LINE_FOLLOW_RETURN_STEER = 0.20f;  // 两轮均正转，抵消残余偏航
+constexpr float LINE_FOLLOW_RETURN_MMPS = 110.0f;
 constexpr float LINE_FOLLOW_REVERSE_CONFIRM_S = 0.015f;
 constexpr float LINE_FOLLOW_TIGHT_START_MM = 15.0f;
 constexpr float LINE_FOLLOW_TIGHT_FULL_MM = 30.0f;
@@ -65,7 +65,11 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
     float measured = e;
 #if LINE_FOLLOW_ONLY
     const bool same_side = race_pace && e * prev_e_ > 0.0f;
-    same_side_s_ = same_side ? fminf(same_side_s_ + dt, LINE_FOLLOW_CONFIRM_S) : 0.0f;
+    const bool near_center = fabsf(e) < LINE_FOLLOW_TIGHT_START_MM &&
+                             fabsf(prev_e_) < LINE_FOLLOW_TIGHT_START_MM;
+    // 把居中也看作独立区间。穿越中线的首拍保留 D，连续居中一个滤波周期后清掉拖尾。
+    const bool centered = e == 0.0f && prev_e_ == 0.0f && race_pace;
+    same_side_s_ = (same_side || centered) ? fminf(same_side_s_ + dt, LINE_FOLLOW_CONFIRM_S) : 0.0f;
     // 最外侧单路/相邻两路会跳变约 5 mm。同侧外缘平滑，换侧立即跟随读数。
     if (same_side && fabsf(e) >= 20.0f && fabsf(prev_e_) >= 20.0f) {
         measured = filtered_e_ + dt / (LINE_FOLLOW_EDGE_FILTER_S + dt) * (e - filtered_e_);
@@ -82,8 +86,15 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
         const int16_t drive = clamp_i16(straight(base_v_ * speed_scale).left, 0, MOTOR_SUM_MAX / 2);
         if (drive == 0) return {0, 0};
 
+        // 中心附近 0/10 mm 单拍跳变会产生 2000 mm/s 的虚假尖峰。进出急弯不裁剪。
+        if (near_center) de = clampf(de, -LINE_FOLLOW_CENTER_RATE_MAX, LINE_FOLLOW_CENTER_RATE_MAX);
         race_rate_ += dt / (LINE_FOLLOW_D_FILTER_S + dt) * (de - race_rate_);
-        const float pd = pd_.step(measured, race_rate_, LINE_FOLLOW_D_LIMIT);
+        if (centered && same_side_s_ >= LINE_FOLLOW_D_FILTER_S) race_rate_ = 0.0f;
+        // 换侧确认只作用于小偏差的 P 项，越过中线时完整保留 D 项制动。
+        const float transient = fabsf(e) < LINE_FOLLOW_TIGHT_START_MM
+            ? 1.0f - same_side_s_ / LINE_FOLLOW_CONFIRM_S : 0.0f;
+        const float p_error = measured * (1.0f - LINE_FOLLOW_TRANSIENT_STEER_REDUCTION * transient);
+        const float pd = pd_.step(p_error, race_rate_, LINE_FOLLOW_D_LIMIT);
         const float position = fabsf(measured);
         // 12.5 mm 以后逐渐引入位置补偿，20 mm 以上沿用原急弯曲线。
         const float boost_blend = clampf((position - LINE_FOLLOW_BOOST_START_MM) /
@@ -93,17 +104,8 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
                                    (LINE_FOLLOW_TIGHT_FULL_MM - LINE_FOLLOW_TIGHT_START_MM), 0.0f, 1.0f);
         const float turn_limit = 1.0f + 0.12f * tight;
         const float position_boost = 0.48f * edge + 0.10f * tight * tight;
-        float turn = clampf(pd / STEER_MAX + copysignf(position_boost, measured), -turn_limit, turn_limit);
-        // 同侧偏差快速缩小时提前卸舵，最多给一小段反向差速。越线换侧后不再沿用。
-        if (same_side && position >= 10.0f && position < LINE_FOLLOW_TIGHT_START_MM && measured * race_rate_ < 0.0f) {
-            const float release = clampf((fabsf(race_rate_) - 5.0f) / 50.0f, 0.0f, 1.0f);
-            turn += (-copysignf(LINE_FOLLOW_RETURN_STEER, measured) - turn) * release;
-        }
-        const float settled = same_side_s_ / LINE_FOLLOW_CONFIRM_S;
-        // 小偏差仍确认方向。S 弯换向后探头一旦检测到大偏差，立即使用完整差速。
-        const float transient = fabsf(e) < LINE_FOLLOW_TIGHT_START_MM ? (1.0f - settled) : 0.0f;
-        const float demand = fmaxf(fabsf(turn) - LINE_FOLLOW_STEER_DEADBAND, 0.0f) *
-                             (1.0f - LINE_FOLLOW_TRANSIENT_STEER_REDUCTION * transient);
+        const float turn = clampf(pd / STEER_MAX + copysignf(position_boost, measured), -turn_limit, turn_limit);
+        const float demand = fmaxf(fabsf(turn) - LINE_FOLLOW_STEER_DEADBAND, 0.0f);
         const float steer = demand + LINE_FOLLOW_STEER_DEADBAND;
         const float bend = clampf((position - 10.0f) / (LINE_FOLLOW_TIGHT_START_MM - 10.0f), 0.0f, 1.0f);
         const float coast_demand = LINE_FOLLOW_COAST_DEMAND -
@@ -117,8 +119,7 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
         const float gentle = forward_drop + 0.30f * forward_drop * (1.0f - forward_drop);
         // 外缘滤波可能仍停在大偏差，用当拍探头位置提前解除反转，并阻止本拍重入。
         const bool returning = same_side && fabsf(e) < LINE_FOLLOW_RETURN_MM &&
-            ((e * de < 0.0f && fabsf(de) >= LINE_FOLLOW_RETURN_MMPS) ||
-             (e * race_rate_ < 0.0f && fabsf(race_rate_) >= LINE_FOLLOW_RETURN_MMPS));
+            e * race_rate_ < 0.0f && fabsf(race_rate_) >= LINE_FOLLOW_RETURN_MMPS;
         const bool can_reverse = !returning && position > LINE_FOLLOW_REVERSE_START_MM && measured * turn > 0.0f;
         if (!same_side || !can_reverse || steer < LINE_FOLLOW_REVERSE_EXIT) {
             reverse_confirm_s_ = 0.0f;

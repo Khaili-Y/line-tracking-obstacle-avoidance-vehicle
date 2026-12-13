@@ -261,6 +261,56 @@ void printSteadyPwm(float kp, float kd) {
     }
 }
 
+// Decode the UART frames, including both possible phases of the 10 ms transmitter.
+void printReturnPwm() {
+    enum class Trial { Motor, Controller, Ramp };
+    for (int phase : {0, 1}) {
+        for (auto test : {Trial::Motor, Trial::Controller, Trial::Ramp}) {
+            mock_us = 0;
+            Tracker tracker;
+            tracker.setGains(KP_DEFAULT, KD_DEFAULT);
+            tracker.setBaseSpeed(V_BASE_DEFAULT);
+            Motor motor;
+            motor.begin();
+            Drive drive;
+            drive.acceptSerialFrame();
+            const auto tick = [&](float error, bool straight = false) {
+                mock_us += CTRL_PERIOD_US;
+                const auto cmd = straight ? tracker.straight(V_BASE_DEFAULT)
+                                          : tracker.step(error, 0, 1, dt, true);
+#if defined(LINE_FOLLOW_MOTOR_START_PWM)
+                motor.set(cmd.left, cmd.right, true);
+#else
+                motor.set(cmd.left, cmd.right);
+#endif
+                const bool sent = !Serial2.frames.empty();
+                drive.acceptSerialFrame();
+                return sent;
+            };
+            for (int i = 0; i < 200 + phase; ++i) tick(test == Trial::Ramp ? 35 : 15);
+            if (test == Trial::Ramp) {
+                // A continuous -200 mm/s input. Report only freshly transmitted frames.
+                for (int e = 34; e >= 0; --e) {
+                    if (tick(e) && (e == 10 || e == 5 || e == 0)) {
+                        const int l = std::lround(drive.left * 1000), r = std::lround(drive.right * 1000);
+                        std::printf("ramp e=%d left=%d right=%d L-R=%d\n", e, l, r, l-r);
+                    }
+                }
+                continue;
+            }
+            int settled = -1;
+            for (int i = 0; i < 100; ++i) {
+                tick(0, test == Trial::Motor);
+                if (std::lround(drive.left * 1000) != 340 || std::lround(drive.right * 1000) != 340)
+                    settled = -1;
+                else if (settled < 0)
+                    settled = i * CTRL_PERIOD_US / 1000; // first changed input at t=0
+            }
+            std::printf("%s phase=%d settle_ms=%d\n", test == Trial::Motor ? "motor" : "PD+motor", phase, settled);
+        }
+    }
+}
+
 void run(const Path& path, double cruise, double rightGain, float kp, float kd, bool shadow,
          double offsetMm = 0.0, double yawDeg = 0.0, bool disturb = false, int gapMs = 0) {
     // Offset the sensor bar along the stripe, then rotate the car about the bar center.
@@ -364,6 +414,10 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd, 
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--return-pwm") {
+        printReturnPwm();
+        return 0;
+    }
     if (argc == 5 && std::string(argv[1]) == "--gap") {
         run(makeCourse(argv[2]), -1, std::stod(argv[3]), KP_DEFAULT, KD_DEFAULT, false,
             0.0, 0.0, false, std::stoi(argv[4]));
@@ -381,6 +435,7 @@ int main(int argc, char** argv) {
     if (steady ? (argc != 2 && argc != 4) : (argc != 4 && argc != 6)) {
         std::fprintf(stderr, "usage: line_trial course cruise right-wheel-speed-gain [kp kd]\n"
                              "       line_trial --steady [kp kd]\n"
+                             "       line_trial --return-pwm\n"
                              "       line_trial --gap l55|r55 right-gain gap-ms\n"
                              "       line_trial --launch|--disturb right-gain offset-mm yaw-deg\n");
         return 2;

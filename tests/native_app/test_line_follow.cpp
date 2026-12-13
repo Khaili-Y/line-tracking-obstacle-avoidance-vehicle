@@ -55,7 +55,7 @@ static void testEdgePairRejectsOppositeSingleton() {
 static void testSharpTurnDifferential() {
     const int cruise = stableTurn(0.0f).left;
     const auto near_center = stableTurn(5.0f);
-    assert(near_center.left > near_center.right && near_center.left - near_center.right <= 0.08f * cruise
+    assert(near_center.left > near_center.right && near_center.left - near_center.right <= 0.15f * cruise
            && "one center-probe step must produce a small correction");
 
     const auto entry_right = stableTurn(15.0f);
@@ -168,6 +168,9 @@ static void testStraightAndReturn() {
         Tracker::Cmd held{};
         for (int i = 0; i < 80; ++i) held = tracker.step(sign * 20, 0, 1, dt, true);
         assert((sign > 0 ? held.right : held.left) == -306 && "a sustained bend must recover full torque");
+        for (int i = 0; i < 80; ++i) tracker.step(sign * 25, 0, 1, dt, true);
+        const auto jitter = tracker.step(sign * 20, 0, 1, dt, true);
+        assert((sign > 0 ? jitter.right : jitter.left) < 0 && "one outer probe step must not cancel reverse");
         for (float mm : {15.f, 10.f, 0.f, -15.f, 15.f, -10.f, 5.f, 15.f}) {
             const auto cmd = tracker.step(sign * mm, 0, 1, dt, true);
             assert(cmd.left > 0 && cmd.right > 0 && "no zero or reverse target through 15 mm");
@@ -175,7 +178,7 @@ static void testStraightAndReturn() {
         for (int i = 0; i < 60; ++i) tracker.step(sign * 15, 0, 1, dt, true);
         const auto brake_yaw = tracker.step(sign * 10, 0, 1, dt, true);
         const float counter = sign * (brake_yaw.right - brake_yaw.left);
-        assert(brake_yaw.left > 0 && brake_yaw.right > 0 && counter > 0 && counter < 160);
+        assert(brake_yaw.left > 0 && brake_yaw.right > 0 && counter > 0 && counter < 220);
         for (int i = 0; i < 60; ++i) held = tracker.step(sign * 10, 0, 1, dt, true);
         assert((held.left - held.right) * sign > 0 && "same-side return damping must release");
     }
@@ -188,9 +191,8 @@ static void testStraightAndReturn() {
             motor.set(cmd.left, cmd.right, true);
         }
         const int outer = motor.lastLeft(), inner = motor.lastRight();
-        if (mm == 10) assert(outer == 351 && inner == 282);
-        if (mm == 15) assert(outer >= 360 && outer <= 375 && inner >= 210 && inner <= 235 &&
-                             outer - inner >= 135 && outer - inner <= 160);
+        if (mm == 10) assert(outer == 353 && inner == 233);
+        if (mm == 15) assert(outer == 372 && inner == 71 && inner == cmd.right);
         if (mm == 18) assert(inner == 0);
         if (mm == 20) assert(outer == 393 && inner == -306);
         if (mm == 25) assert(outer == 406 && inner == -325);
@@ -209,7 +211,7 @@ static void testDerivativeDampsReturnAndMotorMapsDeadzone() {
     }
     const auto pd = damped.step(15.0f, 0.0f, 1.0f, dt, true);
     const auto p = proportional.step(15.0f, 0.0f, 1.0f, dt, true);
-    assert(pd.left - pd.right > 0 && pd.left - pd.right < p.left - p.right
+    assert(pd.left > 0 && pd.right > 0 && std::abs(pd.left - pd.right) < p.left - p.right
            && "the derivative must reduce steering effort as the error falls");
 
     for (int i = 0; i < 20; ++i) {
@@ -279,6 +281,45 @@ static void testTrackingSlewAndUartReversal() {
     motor.brake();
 }
 
+static void testReturnFrames() {
+    constexpr float dt = CTRL_PERIOD_US * 1e-6f;
+    for (int sign : {-1, 1}) {
+        for (int phase : {0, 1}) {
+            Motor motor;
+            motor.begin();
+            auto tracker = makeTracker();
+            const auto tick = [&](int mm) {
+                mock_us += CTRL_PERIOD_US;
+                const auto cmd = tracker.step(sign * mm, 0, 1, dt, true);
+                Serial2.frames.clear();
+                motor.set(cmd.left, cmd.right, true);
+            };
+            for (int i = 0; i < 100 + phase; ++i) tick(15);
+            int settled_ms = -1;
+            for (int i = 0; i < 40; ++i) {
+                tick(0);
+                if (Serial2.frames.empty()) continue;
+                double a, b, c, d;
+                assert(std::sscanf(Serial2.frames.back().c_str(), "$Car_Pwm:%lf,%lf,%lf,%lf!", &a, &b, &c, &d) == 4);
+                if (a * MOTOR_DIR_A != 0.340 || b * MOTOR_DIR_B != 0.340 ||
+                    c * MOTOR_DIR_C != 0.340 || d * MOTOR_DIR_D != 0.340)
+                    settled_ms = -1;
+                else if (settled_ms < 0)
+                    settled_ms = i * CTRL_PERIOD_US / 1000;
+            }
+            assert(settled_ms >= 0 && settled_ms <= 60);
+            for (int i = 0; i < 100; ++i) tick(35);
+            for (int mm = 34; mm >= 0; --mm) {
+                tick(mm); // -200 mm/s toward center
+                if ((mm == 10 || mm == 5 || mm == 0) && !Serial2.frames.empty()) {
+                    assert((motor.lastLeft() - motor.lastRight()) * sign < 0);
+                    assert(motor.lastLeft() > 0 && motor.lastRight() > 0);
+                }
+            }
+        }
+    }
+}
+
 static void testSkewedLaunch() {
     const auto tick = [](Fsm& fsm, uint8_t mask) {
         return fsm.update(analyzeMask(mask), IR_NO_TARGET, IR_NO_TARGET, CTRL_PERIOD_US * 1e-6f);
@@ -294,7 +335,8 @@ static void testSkewedLaunch() {
         for (int i = 0; i < 12000; ++i) {
             const auto cmd = tick(fsm, (i / 10) % 2 ? single : pair);
             if (i >= 19) assert(fsm.state() == Fsm::ST_TRACK);
-            assert((right ? cmd.left : cmd.right) >= 340);
+            // While converging, D can momentarily make the other side faster.
+            assert((cmd.left >= 340 || cmd.right >= 340) && cmd.left > 0 && cmd.right > 0);
         }
         for (int i = 0; i < 80; ++i) {
             const auto cmd = tick(fsm, 0x18);
@@ -599,6 +641,7 @@ int main() {
     testStraightAndReturn();
     testDerivativeDampsReturnAndMotorMapsDeadzone();
     testTrackingSlewAndUartReversal();
+    testReturnFrames();
     testFinishArmsAfterLeavingStart();
     testEdgeLineRecovery();
     testSearchWithJitter();

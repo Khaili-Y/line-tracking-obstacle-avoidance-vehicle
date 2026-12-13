@@ -42,14 +42,12 @@ static int16_t slew(int16_t current, int16_t target) {
     return current + clamp_i16(target - current, -step, step);
 }
 
-static int16_t slewTrack(int16_t current, int16_t target, int16_t sent, bool fast_turn) {
+static int16_t slewTrack(int16_t current, int16_t target, int16_t sent, int step) {
     target = clamp_i16(target, -MOTOR_MAX_PWM, MOTOR_MAX_PWM);
     // 等实际发出零 PWM 再切换方向，避免死区映射把正负起转指令直接相接。
     if (current == 0 && sent * target < 0) return 0;
-    const bool fast = fast_turn || current < 0 || target < 0;
     if (current * target < 0) target = 0;
-    if (!fast) return slew(current, target);
-    return current + clamp_i16(target - current, -LINE_FOLLOW_TURN_SLEW, LINE_FOLLOW_TURN_SLEW);
+    return current + clamp_i16(target - current, -step, step);
 }
 
 void Motor::begin() {
@@ -95,11 +93,18 @@ void Motor::set(int16_t left, int16_t right, bool compensate_deadzone) {
     right = trimSide(right, trim_r_);
     applySumLimit(left, right);
     if (compensate_deadzone) {
-        const bool fast_turn = abs(left - right) >= LINE_FOLLOW_FAST_TURN_DIFF;
-        cur_l_ = slewTrack(cur_l_, left, sent_l_, fast_turn);
-        cur_r_ = slewTrack(cur_r_, right, sent_r_, fast_turn);
-        pwm_l_ = mapDeadzone(cur_l_);
-        pwm_r_ = mapDeadzone(cur_r_);
+        // 两轮共用同一步进，回正和轻度反修时优先消除原差速。反转目标仍用急弯斜率。
+        const int diff = cur_l_ - cur_r_;
+        const int target_diff = left - right;
+        const bool releasing = left >= 0 && right >= 0 &&
+            ((diff > 0 && target_diff < diff) || (diff < 0 && target_diff > diff));
+        const int step = releasing ? LINE_FOLLOW_RETURN_SLEW : LINE_FOLLOW_TURN_SLEW;
+        cur_l_ = slewTrack(cur_l_, left, sent_l_, step);
+        cur_r_ = slewTrack(cur_r_, right, sent_r_, step);
+        // 用斜率限制后的逻辑值判断是否已起步。反转仍须跨过电机死区。
+        const bool cruising = cur_l_ >= LINE_FOLLOW_CRUISE_PWM || cur_r_ >= LINE_FOLLOW_CRUISE_PWM;
+        pwm_l_ = cruising && cur_l_ > 0 ? cur_l_ : mapDeadzone(cur_l_);
+        pwm_r_ = cruising && cur_r_ > 0 ? cur_r_ : mapDeadzone(cur_r_);
         applySumLimit(pwm_l_, pwm_r_);
     } else {
         pwm_l_ = cur_l_ = slew(cur_l_, left);

@@ -77,8 +77,9 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #define LINE_FOLLOW_MOTOR_START_PWM 210   // 千分比，地面实车起转阈值待测
 #define LINE_FOLLOW_MOTOR_MAP_END_PWM 295 // ≥ 此值保持原目标 PWM
 #define MOTOR_SLEW 6
-#define LINE_FOLLOW_TURN_SLEW 24       // 急弯与反转段每 5 ms 的逻辑 PWM 步进
-#define LINE_FOLLOW_FAST_TURN_DIFF 120 // 激活外轮快速步进的左右逻辑 PWM 差
+#define LINE_FOLLOW_TURN_SLEW 24       // 循迹每 5 ms 的逻辑 PWM 步进
+#define LINE_FOLLOW_RETURN_SLEW 60     // 两侧目标均非负且正在卸掉原差速
+#define LINE_FOLLOW_CRUISE_PWM 280    // 一侧已达到巡航速度时，正转指令直接透传
 #define RACE_DECEL_STEP 32  // 每 5 ms 最多收回 3.2 个百分点。
 
 /* 总占空比软限流（T26）。四台 N20 堵转合计约 2.7A，而驱动板能否承载未实测。
@@ -105,7 +106,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 
 // 丢线搜索基准与转向差速，保证在四驱地面阻力下能转得动。
 #define V_SEARCH ((LINE_FOLLOW_ONLY ? 10.0f : 100.0f) / MOTOR_MAX_PWM)
-#define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.060f : (USE_ULTRASONIC ? 0.012f : 0.025f))
+#define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.16f : (USE_ULTRASONIC ? 0.012f : 0.025f))
 #define RACE_D_FILTER_SEC 0.025f
 #define STEER_MAX 100
 #define CURVE_DERATE 0.35f
