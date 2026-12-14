@@ -46,7 +46,7 @@ int main() {
     feed(0x0c, 24);
     feed(0x03, 28);
     feed(0, 310);
-    feed(0x18, 500);
+    feed(0x18, LINE_FOLLOW_FINISH_ARM_MS / (CTRL_PERIOD_US / 1000) + 30);
     feed(0xff, 12);
     assert(g_fsm.finished() && !Serial2.moving);
 }

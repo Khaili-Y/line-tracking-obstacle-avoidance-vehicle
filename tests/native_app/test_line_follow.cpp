@@ -397,7 +397,7 @@ static void testFinishArmsAfterLeavingStart() {
         assert(fsm.state() == Fsm::ST_TRACK && "an early split sweep must not end the run");
 
         // The second run sampled r0-r4 plus r7. Hold the pattern across the time gate.
-        feed(0x9f, 1100);
+        feed(0x9f, LINE_FOLLOW_FINISH_ARM_MS);
         assert(fsm.state() == Fsm::ST_TRACK
                && "an early broad mark must stay excluded until the main line is reacquired");
 
@@ -619,6 +619,7 @@ static void testLostStatistics() {
     feed(0x18, 100);
     feed(0, 200);  // LOST from 4865 to 5010
     feed(0x18, 100);
+    feed(0x18, LINE_FOLLOW_FINISH_ARM_MS);
     feed(0xff, 30);
     assert(fsm.finished());
     log = RunLog{};
@@ -649,6 +650,7 @@ static void testLostStatistics() {
         feed(0, 65);
         feed(0x18, 10);
     }
+    feed(0x18, LINE_FOLLOW_FINISH_ARM_MS);
     feed(0xff, 30);
     assert(fsm.finished());
     log = RunLog{};
@@ -670,7 +672,8 @@ static void testLostStatistics() {
     double sum = 0;
     for (double pct : bins) { assert(pct > 0); sum += pct; }
     assert(fabs(sum - 100) < 0.04);
-    assert(fabs(bins[5] * track / 100 - 3010) < 1);
+    // Percentages are printed to 0.01%, so the rounding error scales with track time.
+    assert(fabs(bins[5] * track / 100 - 3010) <= track * 0.00005 + 0.001);
     std::printf("%s\n", stats.c_str());
 
     // The final TRACK tick falls between UART transmissions while the inner wheel ramps down.
@@ -685,6 +688,7 @@ static void testLostStatistics() {
     feed(0, 5);
     assert(fsm.state() == Fsm::ST_LOST && motor.sentLeft() != left);
     feed(0x18, 50);
+    feed(0x18, LINE_FOLLOW_FINISH_ARM_MS);
     feed(0xff, 30);
     assert(fsm.finished());
     const auto last = getLog();
@@ -720,10 +724,12 @@ static void testShadowTracking() {
     assert(confirmed.left != confirmed.right && "a persistent clean observation must be accepted");
     feed(0x18, 80);
 
-    const auto slow = feed(0x3c, 250);
+    const auto wide = feed(0x3c, 250);
+    assert(!fsm.trackLimited() && wide.left == straight.left && wide.right == straight.right);
+    const auto slow = feed(0x3e, 100);
     assert(fsm.trackLimited());
     assert(slow.left > 0 && slow.left == slow.right && slow.left < straight.left);
-    const auto stopped = feed(0x3c, 230);
+    const auto stopped = feed(0x3e, 130);
     assert(fsm.state() == Fsm::ST_TRACK && stopped.left == 0 && stopped.right == 0);
     const auto resumed = feed(0x18, 80);
     assert(!fsm.trackLimited());
@@ -847,7 +853,7 @@ int main() {
     advance(200);
     assert(Serial2.moving && "a short loss must allow time to find the line again");
     mock_gray = center;
-    advance(650);
+    advance(LINE_FOLLOW_FINISH_ARM_MS);
     assert(g_motor.lastLeft() > 0 && g_motor.lastLeft() == g_motor.lastRight());
 
     mock_gray = 0xff;

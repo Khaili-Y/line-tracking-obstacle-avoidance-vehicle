@@ -67,6 +67,8 @@ private:
     float clear_ms_ = 0.0f;
     float race_center_ms_ = 0.0f;
     float finish_arm_narrow_ms_ = 0.0f;
+    float finish_sweep_after_ms_ = 0.0f;
+    uint8_t finish_full_cnt_ = 0;
     float start_obstacle_ms_ = 0.0f;
     uint8_t sweep_mask_ = 0;
     uint8_t stripe_wide_cnt_ = 0;

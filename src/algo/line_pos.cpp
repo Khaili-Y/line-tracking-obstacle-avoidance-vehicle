@@ -97,7 +97,10 @@ bool lineTrackingPosition(const LineInfo& line, float prior_mm, float pitch_mm, 
         const uint8_t first = i;
         while (i < GRAY_N && (line.black_mask & (1u << i))) ++i;
         const uint8_t width = i - first;
-        if (width > 3) continue;
+        // 单条斜切主线可连续覆盖四路。仍须通过下方与上一可信线位的距离检查。
+        const bool single_four = LINE_FOLLOW_PROFILE && width == 4 &&
+                                 line.active == 4 && __builtin_popcount(line.black_mask) == 4;
+        if (width > 3 && !single_four) continue;
 
         const float center = (first + i - GRAY_N) * 0.5f * pitch_mm;
         const float position = reversed ? -center : center;

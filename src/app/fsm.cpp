@@ -21,6 +21,8 @@ void Fsm::begin() {
     st_ = ST_ARM;
     race_center_ms_ = 0.0f;
     finish_arm_narrow_ms_ = 0.0f;
+    finish_sweep_after_ms_ = 0.0f;
+    finish_full_cnt_ = 0;
     uncertain_ms_ = 0.0f;
     track_limited_ = false;
     pending_pos_frames_ = 0;
@@ -75,9 +77,10 @@ bool Fsm::stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active)
         return false;
     }
 
-    // 以默认速度折算观测时间；低速过同一条斜线需要更长的窗口。
-    if (sweep_ms_ >= STRIPE_SWEEP_MS) resetStripe();
-    const float sweep_scale = clampf(trk_.baseSpeed() / V_BASE_DEFAULT, 0.1f, 1.0f);
+    const bool finish = LINE_FOLLOW_PROFILE && entry_active > 1;
+    const float window = finish ? LINE_FOLLOW_FINISH_SWEEP_MS : STRIPE_SWEEP_MS;
+    if (sweep_ms_ >= window) resetStripe();
+    const float sweep_scale = finish ? 1.0f : clampf(trk_.baseSpeed() / V_BASE_DEFAULT, 0.1f, 1.0f);
 
     if (entry_active > 1) {
         const bool confirmed = stripe_wide_cnt_ >= ALLBLACK_HOLD && stripe_split_seen_;
@@ -100,10 +103,14 @@ bool Fsm::stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active)
     sweep_mask_ |= line.black_mask;
     const bool sweep_confirmed = entry_active == 1 ||
         (stripe_wide_cnt_ >= ALLBLACK_HOLD && stripe_split_seen_);
-    const bool stripe = line.all_black ||
+    const bool stripe = (!finish && line.all_black) ||
         (sweep_confirmed && __builtin_popcount(sweep_mask_) >= FINISH_BLACK_N);
-    // 高速掠过斜终点可能仅有两帧覆盖六路，利用同一扫描中相邻的宽线样本确认。
-    if (entry_active > 1 && stripe_wide_cnt_ >= ALLBLACK_HOLD &&
+    // 保留高速斜撞的三帧宽线捷径（例如 5、8、8 路）。循迹档还要求扫到
+    // 分离黑区或覆盖整排，且最后两帧均达到六路。回线冷却期间不走这条路径。
+    const bool spans_bar = __builtin_popcount(sweep_mask_) == GRAY_N;
+    if (finish && stripe_wide_cnt_ >= ALLBLACK_HOLD && (stripe_split_seen_ || spans_bar) &&
+        finish_full_cnt_ >= ALLBLACK_HOLD - 1) return true;
+    if (!finish && entry_active > 1 && stripe_wide_cnt_ >= ALLBLACK_HOLD &&
         line.all_black && black_cnt_ >= ALLBLACK_HOLD - 2) return true;
     if (!stripe) black_cnt_ = 0;
     else if (black_cnt_ < ALLBLACK_HOLD) ++black_cnt_;
@@ -265,6 +272,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
                   other_side || (near_obstacle && st_ != ST_AVOID && !can_turn);
     if (sonar_hold_) {
         if (st_ == ST_ARM) start_ms_ = 0;
+        finish_full_cnt_ = 0;
         resetStripe();
         avo_.resetRecoveryConfirmation();
         trk_.reset();
@@ -327,15 +335,20 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
         run_ms_ += dtms;
         if (!LINE_FOLLOW_PROFILE && line.narrow) last_pos_ = line.pos_mm;
 
-        // 刚出起点时可能扫到分离黑区。先跑过起步段，再在连续窄线上开放终点判断。
+        // 以发车为计时原点。起步等待不计入，提速时同步提前开放终点。
         if (LINE_FOLLOW_PROFILE && finish_arm_narrow_ms_ < LINE_FOLLOW_FINISH_NARROW_MS) {
-            finish_arm_narrow_ms_ = run_ms_ >= LINE_FOLLOW_FINISH_ARM_MS && line.narrow
+            const float arm_ms = LINE_FOLLOW_FINISH_ARM_MS * V_BASE_DEFAULT / fmaxf(trk_.baseSpeed(), 0.10f);
+            finish_arm_narrow_ms_ = run_ms_ >= arm_ms && line.narrow
                                  ? finish_arm_narrow_ms_ + dtms : 0.0f;
         }
         const bool finish_armed = !LINE_FOLLOW_PROFILE ||
                                   finish_arm_narrow_ms_ >= LINE_FOLLOW_FINISH_NARROW_MS;
-        // 四路只作为横线候选的入口；确认后保留斜扫中段的窄黑区记录。
-        if (finish_armed && stripeDetected(line, dtms, 4)) {
+        // 高覆盖连续帧独立计数，不能被斜扫窗口切断，也不能借用前一帧的分离黑区。
+        if (LINE_FOLLOW_PROFILE)
+            finish_full_cnt_ = finish_armed && line.all_black ? finish_full_cnt_ + 1 : 0;
+        const bool sweep_enabled = !LINE_FOLLOW_PROFILE || run_ms_ >= finish_sweep_after_ms_;
+        if (finish_armed && (finish_full_cnt_ >= ALLBLACK_HOLD ||
+                            (sweep_enabled && stripeDetected(line, dtms, 4)))) {
             st_ = ST_FINISH;
             return { 0, 0 };
         }
@@ -346,6 +359,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
             avo_.trigger(dL < dR ? -1 : 1);
             trk_.reset();
             resetStripe();
+            finish_full_cnt_ = 0;
             lost_ms_ = uncertain_ms_ = sonar_clear_ms_ = 0;
             pending_pos_frames_ = 0;
             obstacle_armed_ = false;
@@ -486,6 +500,11 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
             pending_pos_ = track_pos;
         }
         if (recovered) {
+            if (LINE_FOLLOW_PROFILE) {
+                resetStripe();
+                finish_full_cnt_ = 0;
+                finish_sweep_after_ms_ = run_ms_ + LINE_FOLLOW_FINISH_COOLDOWN_MS;
+            }
             // 扫至中央或对侧时先发一拍零指令，清掉电机仍在爬坡退出的反转量。
             // 同侧外缘直接接续急弯。两种路径均用当前实测位置初始化 D 项。
             const float sweep_dir = (last_pos_ >= 0.0f ? 1.0f : -1.0f) * (search_reversed_ ? -1.0f : 1.0f);

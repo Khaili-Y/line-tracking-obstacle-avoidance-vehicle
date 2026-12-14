@@ -28,6 +28,7 @@ def main():
     ]}
     groups["test_motor_release"] = groups["test_motor_bench"]
     groups["test_line_follow"] = ["tests/native_app/test_line_follow.cpp", *groups["test_motor_bench"][1:]]
+    groups["test_exam_finish"] = ["tests/native_app/test_exam_finish.cpp", *groups["test_motor_bench"][1:]]
     groups["test_ultrasonic"] = ["tests/native_app/test_ultrasonic.cpp", *groups["test_motor_bench"][1:]]
     groups["parity_line"] = ["tests/native_app/test_line_parity.cpp", *groups["test_motor_bench"][1:]]
     groups["parity_sonar"] = groups["parity_line"]
@@ -41,7 +42,7 @@ def main():
         options = ["-Itests/native_app", *flags, "-std=c++17"] if sources[0].startswith("tests/native_app/") else flags
         if name == "test_motor_release":
             options += ["-DDEBUG_CMDS=0"]
-        if name in ("test_line_follow", "parity_line"):
+        if name in ("test_line_follow", "test_exam_finish", "parity_line"):
             options += ["-DLINE_FOLLOW_ONLY=1"]
         if name in ("test_ultrasonic", "parity_sonar"):
             options += ["-DUSE_ULTRASONIC=1"]

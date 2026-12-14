@@ -171,7 +171,9 @@ Path makeCourse(const std::string& name) {
         const double direction = name[0] == 'r' ? 1.0 : -1.0;
         arc(path, heading, direction * pi / 2, std::stod(name.substr(1)));
     }
-    straight(path, heading, 560.0);
+    // Keep the original bend/launch/gap inputs and provide a physical run-out long
+    // enough to reach the speed-scaled exam finish gate even at v=0.70.
+    straight(path, heading, std::max(560.0, 6600.0 - path.progress.back()));
     path.finishNormal = forward(heading);
     return path;
 }
@@ -316,7 +318,8 @@ void printReturnPwm() {
 }
 
 void run(const Path& path, double cruise, double rightGain, float kp, float kd, bool shadow,
-         double offsetMm = 0.0, double yawDeg = 0.0, bool disturb = false, int gapMs = 0) {
+         double offsetMm = 0.0, double yawDeg = 0.0, bool disturb = false, int gapMs = 0,
+         int gapPosition = 0) {
     // Offset the sensor bar along the stripe, then rotate the car about the bar center.
     double heading = std::atan2(path.startNormal.y, path.startNormal.x) + (disturb ? 0.0 : yawDeg * pi / 180.0);
     Point position = path.points.front() + right(path.startNormal) * (disturb ? 0.0 : offsetMm)
@@ -365,7 +368,10 @@ void run(const Path& path, double cruise, double rightGain, float kp, float kd, 
         mock_gray = sensors(path, localEdge, position, direction);
         // Inject a single dropout near the apex of the first 90-degree R55 turn.
         // After the gap, all inputs again come from the moving car and the physical path.
-        if (gapMs > 0 && sensorHit.progress >= 520.0 && gapStart < 0) {
+        const bool atGap = gapPosition == 0 ? sensorHit.progress >= 520.0 :
+            sensorHit.progress > 450.0 && fsm.state() == Fsm::ST_TRACK &&
+            std::abs(fsm.lastTrackPosition()) == gapPosition;
+        if (gapMs > 0 && atGap && gapStart < 0) {
             gapStart = step;
             std::printf("gap,%.3f\n", step * dt);
         }
@@ -430,15 +436,14 @@ int main(int argc, char** argv) {
         printReturnPwm();
         return 0;
     }
-    if (argc == 5 && std::string(argv[1]) == "--gap") {
+    if ((argc == 5 || argc == 6) && std::string(argv[1]) == "--gap") {
         run(makeCourse(argv[2]), -1, std::stod(argv[3]), KP_DEFAULT, KD_DEFAULT, false,
-            0.0, 0.0, false, std::stoi(argv[4]));
+            0.0, 0.0, false, std::stoi(argv[4]), argc == 6 ? std::stoi(argv[5]) : 0);
         return 0;
     }
     if (argc == 5 && (std::string(argv[1]) == "--launch" || std::string(argv[1]) == "--disturb")) {
         const bool disturb = std::string(argv[1]) == "--disturb";
         Path path = makeCourse("straight");
-        if (disturb) straight(path, 0.0, 1800.0);
         run(path, -1, std::stod(argv[2]), KP_DEFAULT, KD_DEFAULT, false,
             std::stod(argv[3]), std::stod(argv[4]), disturb);
         return 0;
@@ -448,7 +453,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: line_trial course cruise right-wheel-speed-gain [kp kd]\n"
                              "       line_trial --steady [kp kd]\n"
                              "       line_trial --return-pwm\n"
-                             "       line_trial --gap l55|r55 right-gain gap-ms\n"
+                             "       line_trial --gap l55|r55 right-gain gap-ms [abs-last-pos-mm]\n"
                              "       line_trial --launch|--disturb right-gain offset-mm yaw-deg\n");
         return 2;
     }

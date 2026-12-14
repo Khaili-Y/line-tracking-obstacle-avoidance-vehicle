@@ -186,7 +186,9 @@ constexpr float US_RECOVER_LIMIT_MS = 2600.0f;
 
 #define LINE_FOLLOW_START_RETRY_MS 4000
 #define LINE_FOLLOW_LOST_GIVEUP_MS 2800
-#define LINE_FOLLOW_FINISH_ARM_MS 2200  // 离开待起步状态后，暂不把宽黑区计入终点。
+#define LINE_FOLLOW_FINISH_ARM_MS 16000 // 基准速度下从发车算起，按实际设定的基准速度反比缩放
+#define LINE_FOLLOW_FINISH_SWEEP_MS 250 // 仅限循迹终点，不改变找起点的扫描窗口
+#define LINE_FOLLOW_FINISH_COOLDOWN_MS 500 // 回线后只允许连续高覆盖黑带停车
 #define LINE_FOLLOW_FINISH_NARROW_MS 100  // 等待结束后，在连续窄线上开放终点判定。
 
 /* ---------------------------------------------------------------------
