@@ -104,7 +104,7 @@ static void checkTimedTurns() {
         Fsm fsm;
         enterTrack(fsm);
         const auto p = fsm.avoider().params;
-        auto cmd = ticks(fsm, 1, 0x18, 270);
+        auto cmd = ticks(fsm, 1, 0x18, 350);
         assert(cmd.left == 230 && cmd.right == 230 && fsm.trackLimited());
         cmd = ticks(fsm, 1, 0x18, 100, 210);
         assert(!cmd.left && !cmd.right && fsm.state() == Fsm::ST_TRACK);
@@ -112,18 +112,21 @@ static void checkTimedTurns() {
         assert(!cmd.left && !cmd.right);
         cmd = fsm.update(maskLine(0x18), 9999, 9999, 0.005f, false);
         assert(!cmd.left && !cmd.right);
-        cmd = ticks(fsm, 1, 0x18, side < 0 ? 180 : 9999, side > 0 ? 180 : 9999);
-        assert((cmd.right - cmd.left) * side == 200);
-        cmd = ticks(fsm, p.t1 / 5 - 1);
-        assert(fsm.avoider().phase() == Avoider::PH_OUT && cmd.left > 0 && cmd.right > 0);
+        cmd = ticks(fsm, 1, side < 0 ? 0x0c : 0x30, side < 0 ? 287 : 308, side > 0 ? 287 : 308);
+        assert((cmd.right - cmd.left) * side == 380);
+        ticks(fsm, 5, side > 0 ? 0xc0 : 0x03);
+        cmd = ticks(fsm, p.t1 / 5 - 6);
+        assert(fsm.avoider().phase() == Avoider::PH_OUT && cmd.left + cmd.right == 380);
         // A new hazard on the destination side freezes the maneuver and cannot flip its direction.
         cmd = ticks(fsm, 60, 0, side > 0 ? 180 : 9999, side < 0 ? 180 : 9999);
         assert(!cmd.left && !cmd.right && fsm.avoider().phase() == Avoider::PH_OUT);
         cmd = ticks(fsm, 1);
-        assert((cmd.left - cmd.right) * side == 200 && fsm.avoider().phase() == Avoider::PH_ALIGN);
-        cmd = ticks(fsm, p.t2 / 5, 0x18);
-        assert(fsm.avoider().phase() == Avoider::PH_PASS && cmd.left == 280 && cmd.right == 280);
-        ticks(fsm, p.t3 / 5 - 1, 0x18);
+        assert(fsm.avoider().phase() == Avoider::PH_DIAGONAL && cmd.left == 330 && cmd.right == 330);
+        cmd = ticks(fsm, p.gap / 5);
+        assert((cmd.left - cmd.right) * side == 380 && fsm.avoider().phase() == Avoider::PH_ALIGN);
+        cmd = ticks(fsm, p.t2 / 5);
+        assert(fsm.avoider().phase() == Avoider::PH_PASS && cmd.left == 330 && cmd.right == 330);
+        ticks(fsm, p.t3 / 5 - 1);
         assert(fsm.avoider().phase() == Avoider::PH_PASS);
         cmd = ticks(fsm, 1);
         assert((cmd.left - cmd.right) * side == 2 * p.search);
@@ -136,12 +139,10 @@ static void checkTimedTurns() {
         ticks(fsm, 1, 0x18); // jump
         ticks(fsm, 11, 0x18);
         assert(fsm.avoider().phase() == Avoider::PH_SEEK);
-        ticks(fsm, 1, 0x18);
-        assert(fsm.avoider().phase() == Avoider::PH_CENTER);
-        ticks(fsm, 35, 0x18);
-        assert(fsm.state() == Fsm::ST_AVOID);
-        ticks(fsm, 1, 0x18);
-        assert(fsm.state() == Fsm::ST_TRACK);
+        cmd = ticks(fsm, 1, 0x18);
+        assert(fsm.state() == Fsm::ST_TRACK && cmd.left == 230 && cmd.right == 230);
+        cmd = ticks(fsm, 36, 0x18);
+        assert(cmd.left == 340 && cmd.right == 340);
         cmd = ticks(fsm, 110, 0x18, 160);
         assert(!cmd.left && !cmd.right && fsm.state() == Fsm::ST_TRACK);
         ticks(fsm, 65, 0x18);
@@ -151,12 +152,72 @@ static void checkTimedTurns() {
     puts("PASS: mirrored timed turns, range holds, line capture, settling and rearming");
 }
 
+static void checkDeparture() {
+    for (int mask : {0x18, 0, 0x03, 0xff}) {
+        Fsm fsm;
+        enterTrack(fsm);
+        ticks(fsm, 1, 0x18, 308, 183);
+        auto cmd = ticks(fsm, 130, mask);
+        assert(fsm.finished() && !strcmp(fsm.stateName(), "NO_SHIFT"));
+        assert(cmd.left == 0 && cmd.right == 0);
+    }
+    Fsm fsm;
+    enterTrack(fsm);
+    ticks(fsm, 1, 0x18, 308, 287);
+    ticks(fsm, 10, 0xc0);
+    ticks(fsm, 235);
+    assert(fsm.avoider().phase() == Avoider::PH_PASS);
+    auto cmd = ticks(fsm, 10, 0, 9999, 183);
+    assert(!cmd.left && !cmd.right && !strcmp(fsm.stateName(), "SONAR_HOLD"));
+    ticks(fsm, 1, 0x18);
+    ticks(fsm, 15, 0x42);
+    assert(fsm.avoider().phase() == Avoider::PH_PASS);
+    ticks(fsm, 12, 0x30);
+    assert(fsm.state() == Fsm::ST_TRACK);
+    ticks(fsm, 40, 0x18);
+    assert(fsm.state() == Fsm::ST_TRACK);
+    puts("PASS: no blind pass without directed departure; sustained line interrupts pass");
+}
+
+// 实车日志只记录部分帧，补齐相邻读数用于复现 06 → 02 的回线退回搜索问题。
+static void checkLoggedReturn() {
+    for (bool right : {true, false}) {
+        Fsm fsm;
+        enterTrack(fsm);
+        ticks(fsm, 1, right ? 0x30 : 0x0c, right ? 9999 : 299, right ? 299 : 9999);
+        ticks(fsm, 45, right ? 0x20 : 0x04, right ? 9999 : 205, right ? 205 : 9999);
+        ticks(fsm, 15, right ? 0x40 : 0x02);
+        ticks(fsm, 180 + fsm.avoider().params.gap / 5);
+        assert(fsm.avoider().phase() == Avoider::PH_PASS);
+        ticks(fsm, 50, 0);
+        ticks(fsm, 10, right ? 0x20 : 0x04);
+        ticks(fsm, 6, right ? 0x0c : 0x30);
+        ticks(fsm, 6, right ? 0x06 : 0x60);
+        ticks(fsm, 6, right ? 0x06 : 0x60);
+        const auto cmd = ticks(fsm, 1, right ? 0x02 : 0x40);
+        assert(right ? cmd.left < cmd.right : cmd.left > cmd.right);
+        assert(fsm.state() == Fsm::ST_TRACK && fsm.trackingDrive());
+        assert(fsm.lastTrackPosition() == (right ? -25.0f : 25.0f));
+        // 短白缝期间仍按上一可信线位调向。再丢线时应向最后线位找，不沿用障碍侧。
+        ticks(fsm, 8, 0);
+        assert(fsm.state() == Fsm::ST_TRACK);
+        const auto search = ticks(fsm, 6, 0);
+        assert(fsm.state() == Fsm::ST_LOST);
+        assert(right ? search.left < search.right : search.left > search.right);
+        ticks(fsm, 2, right ? 0x04 : 0x20);
+        ticks(fsm, 600, 0x18);
+        assert(fsm.state() == Fsm::ST_TRACK && !fsm.finished());
+    }
+    puts("PASS: logged and mirrored two-to-one sensor transitions follow the actual line after avoidance");
+}
+
 static void checkSearchLimit() {
     Fsm fsm;
     enterTrack(fsm);
-    fsm.avoider().params = {250, 120, 130, 300, 90};
-    ticks(fsm, 1, 0x18, 9999, 240);
-    auto cmd = ticks(fsm, 110);
+    fsm.avoider().params = {250, 120, 130, 300, 90, 0};
+    ticks(fsm, 1, 0x30, 9999, 240);
+    ticks(fsm, 4, 0xc0);
+    auto cmd = ticks(fsm, 106);
     assert(cmd.left - cmd.right == 180);
     cmd = ticks(fsm, 225);
     assert(cmd.right - cmd.left == 180);
@@ -167,10 +228,11 @@ static void checkSearchLimit() {
     puts("PASS: one reverse sweep, timeout latches even when line returns");
 }
 
-// 同 sim/line_trial.cpp 的简化平面模型。右/左探头在距障碍 200 mm 时各触发一次，
+// 同 sim/line_trial.cpp 的简化平面模型。包含实测 183 / 287 mm 和原来的 200 mm，
 // 只检查动作和灰度回线，不模拟回波。轮廓、前伸、死区和左右对称性均为假设。
 static void checkStraightPass() {
-    for (int side : {-1, 1}) for (int dead : {150, 180, 210}) {
+    for (int side : {-1, 1}) for (int dead : {0, 50, 100, 150, 180, 210})
+    for (int distance : {183, 200, 287}) {
         Fsm fsm;
         enterTrack(fsm);
         Motor motor;
@@ -187,7 +249,7 @@ static void checkStraightPass() {
                 const double sensor_y = y + 82 * sin(heading) + (j - 3.5) * 10 * cos(heading);
                 if (fabs(sensor_y) <= 10) mask |= 1 << j;
             }
-            const float range = tick == 0 ? 200 : (tick >= -40 && tick < 0 ? 250 : IR_NO_TARGET);
+            const float range = tick == 0 ? distance : (tick >= -40 && tick < 0 ? 330 : IR_NO_TARGET);
             const auto cmd = fsm.update(maskLine(mask), side < 0 ? range : IR_NO_TARGET,
                                         side > 0 ? range : IR_NO_TARGET, 0.005f);
             motor.set(cmd.left, cmd.right, fsm.trackingDrive(), fsm.state() == Fsm::ST_AVOID);
@@ -200,18 +262,29 @@ static void checkStraightPass() {
             x += 0.0025 * (vl + vr) * c;
             y += 0.0025 * (vl + vr) * s;
             // 分离轴定理，车轮包络 143×152，障碍 150×100，内缘紧贴黑线边缘。
-            const double dx = 82 + 200 + 75 - x, dy = side * 60 - y;
+            const double dx = 82 + distance + 75 - x, dy = side * 60 - y;
             assert(fabs(dx) > 75 + u * 71.5 + w * 76 ||
                    fabs(dy) > 50 + w * 71.5 + u * 76 ||
                    fabs(dx*c + dy*s) > 71.5 + u * 75 + w * 50 ||
                    fabs(dy*c - dx*s) > 76 + w * 75 + u * 50);
         }
-        assert(x > 82 + 200 + 150 + 71.5 && fsm.state() == Fsm::ST_TRACK && fabs(y) < 10);
+        assert(x > 82 + distance + 150 + 71.5 && fsm.state() == Fsm::ST_TRACK && fabs(y) < 10);
     }
-    puts("PASS: straight 150x100 obstacle model, mirrored passes at three assumed deadbands");
+    puts("PASS: 36 straight 150x100 obstacle passes, both sides, three distances and six deadbands");
 }
 
 static void checkTuning() {
+    Preferences legacy;
+    assert(legacy.begin("silk-avoid", false));
+    const uint16_t old[] = {295, 610, 620, 2250, 45};
+    legacy.putBytes("params1", old, sizeof(old));
+    legacy.end();
+    assert(storeAvoidParams(false));
+    assert(g_fsm.avoider().params.dist == 295 && g_fsm.avoider().params.gap == AvoidParams{}.gap);
+    execCmd("set gap 155");
+    execCmd("set gap 301");
+    execCmd("set gap -1");
+    execCmd("set gap 0.5");
     execCmd("set t1 550");
     execCmd("set t1 0");
     execCmd("set t1 550.5");
@@ -223,9 +296,9 @@ static void checkTuning() {
     execCmd("saveavoid");
     execCmd("resetavoid");
     auto& p = g_fsm.avoider().params;
-    assert(p.t1 == 600 && p.dist == 220);
+    assert(p.t1 == 600 && p.dist == 300);
     assert(storeAvoidParams(false));
-    assert(p.t1 == 550 && p.t2 == 440 && p.t3 == 1900 && p.dist == 250 && p.search == 95);
+    assert(p.t1 == 550 && p.t2 == 440 && p.t3 == 1900 && p.dist == 250 && p.search == 95 && p.gap == 155);
     execCmd("start");
     execCmd("set t2 650");
     execCmd("resetavoid");
@@ -238,6 +311,8 @@ int main() {
     checkRanging();
     checkAvoidance();
     checkTimedTurns();
+    checkDeparture();
+    checkLoggedReturn();
     checkSearchLimit();
     checkStraightPass();
     mock_gpio[PIN_BTN] = HIGH;
@@ -256,6 +331,12 @@ int main() {
         loop();
     }
     assert(g_paused && !Serial2.moving);
+    g_avoid_log = AvoidLog{};
+    Serial.frames.clear();
+    execCmd("avoidlog");
+    assert(!Serial.frames.empty() && Serial.frames.front().find("triggers=0") != std::string::npos);
+    assert(Serial.frames.back().find("START_CLEAR") != std::string::npos);
+    puts("PASS: BOOT braking persists sonar history for disconnected runs");
     checkTuning();
     assert(g_paused && !Serial2.moving);
     execCmd("set v 0.37");

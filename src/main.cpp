@@ -12,6 +12,8 @@
 #include "app/fsm.h"
 #if USE_ULTRASONIC
 #include <Preferences.h>
+#include "app/avoid_log.h"
+static AvoidLog g_avoid_log;
 #endif
 #if LINE_FOLLOW_ONLY
 #include "app/run_log.h"
@@ -73,6 +75,9 @@ static void stopRun() {
     g_manual = g_manual4 = false;
 #endif
     g_motor.brake();
+#if USE_ULTRASONIC
+    g_avoid_log.save();
+#endif
 }
 
 static void startRun() {
@@ -139,8 +144,8 @@ static void dbgHelp() {
 #if USE_ULTRASONIC
 static void printAvoidParams() {
     const auto& p = g_fsm.avoider().params;
-    Serial.printf("# dist=%u mm warn=%.0f mm t1=%u t2=%u t3=%u ms search=%u pwm\n",
-                  p.dist, p.warningMm(), p.t1, p.t2, p.t3, p.search);
+    Serial.printf("# dist=%u mm warn=%.0f mm t1=%u gap=%u t2=%u t3=%u ms search=%u pwm\n",
+                  p.dist, p.warningMm(), p.t1, p.gap, p.t2, p.t3, p.search);
 }
 
 static bool storeAvoidParams(bool write) {
@@ -150,9 +155,23 @@ static bool storeAvoidParams(bool write) {
     AvoidParams saved;
     bool ok;
     if (write) {
-        ok = nvs.putBytes("params1", &p, sizeof(p)) == sizeof(p);
+        ok = nvs.putBytes("params2", &p, sizeof(p)) == sizeof(p);
     } else {
-        ok = nvs.getBytes("params1", &saved, sizeof(saved)) == sizeof(saved) && saved.valid();
+        if (nvs.getBytesLength("params2") == sizeof(saved)) {
+            ok = nvs.getBytes("params2", &saved, sizeof(saved)) == sizeof(saved);
+        } else {
+            // 升级前保存的五个 uint16_t 仍可读，新增的 gap 使用当前默认值。
+            uint16_t old[5]{};
+            ok = nvs.getBytes("params1", old, sizeof(old)) == sizeof(old);
+            if (ok) {
+                saved.dist = old[0];
+                saved.t1 = old[1];
+                saved.t2 = old[2];
+                saved.t3 = old[3];
+                saved.search = old[4];
+            }
+        }
+        ok = ok && saved.valid();
         if (ok) p = saved;
     }
     nvs.end();
@@ -174,15 +193,16 @@ static bool tuneAvoid(const char* name, float value) {
     uint16_t* field = nullptr;
     if (!strcmp(name, "dist")) field = &next.dist;
     else if (!strcmp(name, "t1")) field = &next.t1;
+    else if (!strcmp(name, "gap")) field = &next.gap;
     else if (!strcmp(name, "t2")) field = &next.t2;
     else if (!strcmp(name, "t3")) field = &next.t3;
     else if (!strcmp(name, "search")) field = &next.search;
     else return false;
     if (!avoidTuningAllowed()) return true;
-    if (value >= 0 && value <= 3200 && value == floorf(value)) *field = uint16_t(value);
-    else *field = 0;
-    if (!next.valid()) {
-        Serial.println("# integers: dist 150..350, t1/t2 100..900, t3 300..3200, search 25..150");
+    const bool integer = value >= 0 && value <= 3200 && value == floorf(value);
+    if (integer) *field = uint16_t(value);
+    if (!integer || !next.valid()) {
+        Serial.println("# integers: dist 150..350, t1/t2 100..900, gap 0..300, t3 300..3200, search 25..150");
         return true;
     }
     g_fsm.avoider().params = next;
@@ -232,6 +252,9 @@ static void execCmd(const char* s) {
         if (g_paused || g_fsm.finished() || g_fsm.state() == Fsm::ST_ARM) RunLog::print();
 #endif
 #if USE_ULTRASONIC
+    } else if (!strcmp(s, "avoidlog")) {
+        if (g_paused || g_fsm.finished() || g_fsm.state() == Fsm::ST_ARM) g_avoid_log.print();
+        else Serial.println("# stop before reading avoidlog");
     } else if (!strcmp(s, "saveavoid")) {
         if (!avoidTuningAllowed()) return;
         Serial.println(storeAvoidParams(true) ? "# avoidance saved" : "# avoidance save failed");
@@ -450,7 +473,7 @@ void setup() {
     g_fsm.begin();
 #if USE_ULTRASONIC
     Serial.println(storeAvoidParams(false) ? "# avoidance loaded" : "# avoidance defaults");
-    Serial.println("# stop then set dist/t1/t2/t3/search; saveavoid / resetavoid");
+    Serial.println("# stop then set dist/t1/gap/t2/t3/search; saveavoid / resetavoid / avoidlog");
     printAvoidParams();
 #endif
     applyParams();
@@ -533,7 +556,7 @@ void loop() {
     } else if (g_paused || g_fsm.finished()) {
         g_motor.brake();
     } else {
-#if LINE_FOLLOW_ONLY
+#if LINE_FOLLOW_PROFILE
         const auto before = g_fsm.state();
 #endif
         const Fsm::Cmd cmd = g_fsm.update(line, dL, dR, dt, g_range.ready());
@@ -552,6 +575,10 @@ void loop() {
         g_motor.set(l, r, g_fsm.trackingDrive(), USE_ULTRASONIC && state == Fsm::ST_AVOID);
 #if LINE_FOLLOW_ONLY
         g_run_log.sample(before, g_fsm, line, g_motor, g_v);
+#elif USE_ULTRASONIC
+        g_avoid_log.sample(g_fsm, g_motor, line.black_mask, dL, dR);
+        if (before == Fsm::ST_TRACK && state == Fsm::ST_AVOID) g_avoid_log.triggered();
+        if (g_fsm.finished()) g_avoid_log.save();
 #endif
     }
 

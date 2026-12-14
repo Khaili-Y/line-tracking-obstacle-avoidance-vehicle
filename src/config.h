@@ -39,7 +39,7 @@
 #define IR_KIND_DIGITAL 1
 #define IR_KIND IR_KIND_DIGITAL
 #define IR_DIGITAL_ACTIVE_LOW 1
-#define RANGE_TRIGGER_MM (USE_ULTRASONIC ? 220.0f : 260.0f)
+#define RANGE_TRIGGER_MM (USE_ULTRASONIC ? 300.0f : 260.0f)
 #define RANGE_CLEAR_MM (USE_ULTRASONIC ? 300.0f : 420.0f)
 #define RANGE_CONFIRM_CNT (USE_ULTRASONIC ? 1 : IR_CONFIRM_CNT)
 #define IR_NO_TARGET 9999.0f
@@ -141,22 +141,26 @@ constexpr float ESTIMATED_MAX_MMPS =
 #if USE_ULTRASONIC
 // 双超声试车初值，时间单位 ms，差速为单侧 PWM 千分比。尚待地面标定。
 struct AvoidParams {
-    uint16_t dist = 220;
+    uint16_t dist = 300;
     uint16_t t1 = 600;
     uint16_t t2 = 600;
-    uint16_t t3 = 2850;
-    uint16_t search = 30;
+    uint16_t t3 = 2200;
+    uint16_t search = 35;
+    uint16_t gap = 140;  // 转出后斜向前行的时间上限，ms
 
     bool valid() const {
         return dist >= 150 && dist <= 350 && t1 >= 100 && t1 <= 900 &&
                t2 >= 100 && t2 <= 900 && t3 >= 300 && t3 <= 3200 &&
-               search >= 25 && search <= 150;
+               search >= 25 && search <= 150 && gap <= 300;
     }
     float warningMm() const { return dist + 80.0f; }
 };
 constexpr float US_STOP_MM = 80.0f;
-constexpr float US_MANEUVER_SPEED = 0.28f; // 仅定时绕行和扫线，不限制正常循迹速度
-constexpr int US_TURN_PWM = 100;
+constexpr float US_MANEUVER_SPEED = 0.28f; // 扫线基准，不限制正常循迹速度
+constexpr float US_PASS_SPEED = 0.33f;
+constexpr int US_OUTER_PWM = 380; // 转出和回正时内轮目标为零，降低向前顶的速度。
+constexpr float US_EDGE_MM = 2.0f * GRAY_PITCH_MM;
+constexpr float US_DEPART_MS = 20.0f;
 constexpr float US_SEEK_MS = 1100.0f;
 constexpr float US_RETRY_MS = 650.0f;
 constexpr float US_SETTLE_MS = 180.0f;

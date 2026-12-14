@@ -4,18 +4,18 @@
 #include "algo/line_pos.h"
 
 #if USE_ULTRASONIC
-// 超声版的方向在触发时锁定。只有回线阶段允许灰度改变动作。
+// 超声版锁定避障方向，用灰度检查转出效果并提前捕获回到视场内的主线。
 class Avoider {
 public:
-    enum Phase : uint8_t { PH_NONE, PH_OUT, PH_ALIGN, PH_PASS, PH_SEEK, PH_CENTER, PH_TIMEOUT };
+    enum Phase : uint8_t { PH_NONE, PH_OUT, PH_DIAGONAL, PH_ALIGN, PH_PASS, PH_SEEK, PH_TIMEOUT, PH_NO_SHIFT };
     AvoidParams params;
-    void trigger(int8_t obstacle_side);
+    void trigger(int8_t obstacle_side, const LineInfo& line);
     void cancel();
     void update(const LineInfo& line, float dt);
     void resetRecoveryConfirmation();
     Phase phase() const { return phase_; }
     const char* phaseName() const;
-    bool timedOut() const { return phase_ == PH_TIMEOUT; }
+    bool timedOut() const { return phase_ == PH_TIMEOUT || phase_ == PH_NO_SHIFT; }
     bool active() const { return phase_ != PH_NONE; }
     int side() const { return side_; }
     int steer() const;  // 正值为右转，负值为左转。
@@ -24,8 +24,11 @@ private:
     int side_ = 0;
     float elapsed_ms_ = 0;
     float seek_ms_ = 0;
-    float centered_ms_ = 0;
     float last_mm_ = 0;
+    float white_ms_ = 0;
+    bool saw_edge_ = false;
+    bool started_centered_ = false;
+    float turn_scale_ = 1, pass_scale_ = 1;
     uint8_t frames_ = 0;
     bool candidate_ = false;
     bool retry_ = false;

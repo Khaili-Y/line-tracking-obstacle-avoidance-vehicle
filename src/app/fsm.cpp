@@ -47,6 +47,7 @@ void Fsm::reset() {
 const char* Fsm::stateName() const {
 #if USE_ULTRASONIC
     if (sonar_hold_ && !finished()) return "SONAR_HOLD";
+    if (avo_.timedOut()) return avo_.phaseName();
     if (st_ == ST_AVOID) return avo_.phaseName();
     if (st_ == ST_TRACK && track_limited_) return "SLOW";
 #endif
@@ -178,6 +179,13 @@ Fsm::Cmd Fsm::updateStart(const LineInfo& line, float dt) {
 }
 
 Fsm::Cmd Fsm::trackLine(float pos_mm, float dt, float speed_scale) {
+#if USE_ULTRASONIC
+    // 回线后由共用循迹处理单路、短白缝和真丢线，最初 180 ms 只限制速度。
+    if (st_ == ST_TRACK && avoid_cd_ms_ > AVOID_COOLDOWN_MS - US_SETTLE_MS &&
+        trk_.baseSpeed() > V_AVOID) {
+        speed_scale = fminf(speed_scale, V_AVOID / trk_.baseSpeed());
+    }
+#endif
     // 只有 esp32dev 的 35% → 70% 需要居中解锁，纯循迹从第一帧窄线就用设定基准。
     if (!LINE_FOLLOW_PROFILE && race_center_ms_ < RACE_ACCEL_CENTER_MS && trk_.baseSpeed() > START_V_MAX) {
         speed_scale *= START_V_MAX / trk_.baseSpeed();
@@ -209,8 +217,13 @@ bool Fsm::acceptTrackPosition(const LineInfo& line, float& pos_mm) {
 #if USE_ULTRASONIC
 Fsm::Cmd Fsm::sonarDrive() const {
     // 独立的通过基准；下调巡航速度时，两个轮子的目标同比缩小。
+    if (avo_.phase() == Avoider::PH_PASS || avo_.phase() == Avoider::PH_DIAGONAL) {
+        const int16_t pass = lroundf(fminf(trk_.baseSpeed(), US_PASS_SPEED) * MOTOR_MAX_PWM);
+        return {pass, pass};
+    }
     const float scale = fminf(1.0f, trk_.baseSpeed() / US_MANEUVER_SPEED);
-    const float base = US_MANEUVER_SPEED * MOTOR_MAX_PWM;
+    const bool turning = avo_.phase() == Avoider::PH_OUT || avo_.phase() == Avoider::PH_ALIGN;
+    const float base = turning ? US_OUTER_PWM / 2 : US_MANEUVER_SPEED * MOTOR_MAX_PWM;
     const int diff = avo_.steer();
     return {int16_t(lroundf((base + diff) * scale)), int16_t(lroundf((base - diff) * scale))};
 }
@@ -266,10 +279,14 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
         }
     }
     const bool can_turn = st_ == ST_TRACK && obstacle_armed_ && avoid_cd_ms_ <= 0 && !line.lost;
-    const bool other_side = st_ == ST_AVOID && (avo_.side() > 0 ? dL : dR) < trigger;
+    const bool turning_out = avo_.phase() == Avoider::PH_OUT || avo_.phase() == Avoider::PH_DIAGONAL ||
+                             avo_.phase() == Avoider::PH_ALIGN;
+    // 转出时允许原侧暂时仍有回波。通过和找线阶段，任一侧再出现近障均需停车。
+    const bool path_blocked = st_ == ST_AVOID && near_obstacle &&
+                              (!turning_out || (avo_.side() > 0 ? dL : dR) < trigger);
     // 两侧都近时，即使距离差大，也不能假设较远侧能容下车身。
     sonar_hold_ = !range_ready || nearest < US_STOP_MM || (dL < trigger && dR < trigger) ||
-                  other_side || (near_obstacle && st_ != ST_AVOID && !can_turn);
+                  path_blocked || (near_obstacle && st_ != ST_AVOID && !can_turn);
     if (sonar_hold_) {
         if (st_ == ST_ARM) start_ms_ = 0;
         finish_full_cnt_ = 0;
@@ -356,7 +373,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
 #if USE_ULTRASONIC
         // 先判断终点，再响应近障。线位跳变或宽黑区的确认不能掩盖近障。
         if (near_obstacle) {
-            avo_.trigger(dL < dR ? -1 : 1);
+            avo_.trigger(dL < dR ? -1 : 1, line);
             trk_.reset();
             resetStripe();
             finish_full_cnt_ = 0;
@@ -445,9 +462,7 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
     case ST_AVOID: {
         run_ms_ += dtms;
         avo_.update(line, dt);
-#if USE_ULTRASONIC
-        if (avo_.phase() == Avoider::PH_CENTER || !avo_.active()) last_pos_ = line.pos_mm;
-#else
+#if !USE_ULTRASONIC
         if (!line.lost && !avo_.searchingForLine()) last_pos_ = line.pos_mm;
 #endif
 
@@ -457,16 +472,20 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
         }
 
         if (!avo_.active()) {
+#if USE_ULTRASONIC
+            // 已确认主线。新线位可能已经越过车头中心，后续找线方向只由当前线位决定。
+            last_pos_ = line.pos_mm;
+            pending_pos_frames_ = 0;
+            lost_ms_ = uncertain_ms_ = 0;
+            finish_sweep_after_ms_ = run_ms_ + LINE_FOLLOW_FINISH_COOLDOWN_MS;
+            trk_.reset();
+#endif
             avoid_cd_ms_ = (float)AVOID_COOLDOWN_MS;
             st_ = ST_TRACK;
             return trackLine(line.pos_mm, dt);
         }
 
 #if USE_ULTRASONIC
-        if (avo_.phase() == Avoider::PH_CENTER) {
-            const float base = trk_.baseSpeed();
-            return trackLine(line.pos_mm, dt, base > V_AVOID ? V_AVOID / base : 1.0f);
-        }
         trk_.reset();
         return sonarDrive();
 #else
