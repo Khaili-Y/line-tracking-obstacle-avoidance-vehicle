@@ -20,6 +20,12 @@
 #ifndef USE_ULTRASONIC
 #define USE_ULTRASONIC 0
 #endif
+#ifndef LINE_FOLLOW_ONLY
+#define LINE_FOLLOW_ONLY 0
+#endif
+// 两个环境共用循迹控制和参数。只有测距/绕障看 USE_ULTRASONIC，
+// 只有纯循迹专属的日志和屏蔽障碍输入看 LINE_FOLLOW_ONLY。
+#define LINE_FOLLOW_PROFILE (LINE_FOLLOW_ONLY || USE_ULTRASONIC)
 #define PIN_US_TRIG_L 32
 #define PIN_US_TRIG_R 5
 #define PIN_IR_L 33
@@ -50,7 +56,7 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #define PIN_MOTOR_TX 16
 #define PIN_MOTOR_RX 17
 #define MOTOR_UART_BAUD 115200
-#define MOTOR_FRAME_MS (LINE_FOLLOW_ONLY ? 10 : 20)
+#define MOTOR_FRAME_MS (LINE_FOLLOW_PROFILE ? 10 : 20)
 
 // A 左前、B 右前、C 左后、D 右后。A/C/D 用负方向补偿；B 的方向待试转确认。
 #define MOTOR_DIR_A -1
@@ -65,12 +71,6 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
  * 现场用 set triml 1.03 / set trimr 0.97 在线试，找准了再写回这里。 */
 #define MOTOR_TRIM_L 1.00f
 #define MOTOR_TRIM_R 1.00f
-
-#ifndef LINE_FOLLOW_ONLY
-#define LINE_FOLLOW_ONLY 0
-#endif
-// 超声版沿用纯循迹的起点、转向和终点逻辑，另启用避障。
-#define LINE_FOLLOW_PROFILE (LINE_FOLLOW_ONLY || USE_ULTRASONIC)
 
 // 两种固件都使用驱动板的完整千分比范围。
 #define MOTOR_MAX_PWM 1000
@@ -97,16 +97,16 @@ constexpr float ESTIMATED_MAX_MMPS =
     (BATTERY_FULL_V / MOTOR_RATED_V) * (MOTOR_MAX_PWM / 1000.0f);
 // 2S 满电 8.4 V，70% 指令对应理想平均电压约 5.9 V。
 #define CTRL_PERIOD_US 5000
-#define US_CRUISE_MAX 0.28f
-#define V_BASE_DEFAULT (USE_ULTRASONIC ? US_CRUISE_MAX : (LINE_FOLLOW_ONLY ? 0.34f : 0.70f))
-#define KP_DEFAULT (LINE_FOLLOW_ONLY ? 1.55f : (USE_ULTRASONIC ? 3.0f : 5.0f))
+// 纯循迹和双超声都使用左侧数值，右侧仍是 esp32dev 红外版。
+#define V_BASE_DEFAULT (LINE_FOLLOW_PROFILE ? 0.34f : 0.70f)
+#define KP_DEFAULT (LINE_FOLLOW_PROFILE ? 1.55f : 5.0f)
+#define KD_DEFAULT (LINE_FOLLOW_PROFILE ? 0.16f : 0.025f)
 #define CURVE_REF_MM 10.0f
 #define V_AVOID (USE_ULTRASONIC ? 0.23f : 0.103f)  // 超声试车档需在地面复核能否持续移动。
-#define AVOID_BASE_V_MAX (USE_ULTRASONIC ? US_CRUISE_MAX : 0.12f)
+#define AVOID_BASE_V_MAX 0.12f // 红外版偏置循迹
 
 // 丢线搜索基准与转向差速，保证在四驱地面阻力下能转得动。
-#define V_SEARCH ((LINE_FOLLOW_ONLY ? 10.0f : 100.0f) / MOTOR_MAX_PWM)
-#define KD_DEFAULT (LINE_FOLLOW_ONLY ? 0.16f : (USE_ULTRASONIC ? 0.012f : 0.025f))
+#define V_SEARCH ((LINE_FOLLOW_PROFILE ? 10.0f : 100.0f) / MOTOR_MAX_PWM)
 #define RACE_D_FILTER_SEC 0.025f
 #define STEER_MAX 100
 #define CURVE_DERATE 0.35f
@@ -115,7 +115,7 @@ constexpr float ESTIMATED_MAX_MMPS =
 
 // 循迹分级转向：缓弯外侧略快、内侧慢转；急弯外侧正转、内侧反转。
 #define TURN_DEADBAND_DEMAND    0.05f  // demand = |u|/STEER_MAX；约 ±1 mm 内直行
-#define TURN_SHARP_DEMAND       0.55f  // 比赛版及超声版的急弯过渡起点
+#define TURN_SHARP_DEMAND       0.55f  // 红外版急弯过渡起点
 #define GENTLE_OUTSIDE_RATIO    1.15f  // 缓弯外侧最大增速倍数
 #define GENTLE_INSIDE_MIN       0.20f  // 缓弯末端内侧保留比例（慢速正转）
 #define SHARP_OUTSIDE_MIN_RATIO 1.15f  // 急弯起始外侧正转倍数
@@ -137,13 +137,37 @@ constexpr float ESTIMATED_MAX_MMPS =
 // 轮外长 143mm，最大障碍深 150mm。低速绕障暂按约 350mm 的通过距离整定。
 #define AVOID_BLIND_MS 2500
 #define AVOID_TIMEOUT_MS 5500
-#define AVOID_COOLDOWN_MS 450
-#define AVOID_RECOVER_CONFIRM_FRAMES 12  // 以 5 ms 控制周期连续确认约 60 ms
-#define SEARCH_STEER (LINE_FOLLOW_ONLY ? 370 : 250)
+#define AVOID_COOLDOWN_MS (USE_ULTRASONIC ? 500 : 450)
+#if USE_ULTRASONIC
+// 双超声试车初值，时间单位 ms，差速为单侧 PWM 千分比。尚待地面标定。
+struct AvoidParams {
+    uint16_t dist = 220;
+    uint16_t t1 = 600;
+    uint16_t t2 = 600;
+    uint16_t t3 = 2850;
+    uint16_t search = 30;
 
-// 比赛模式在启动命令后等两秒；纯循迹要求五路，超声版要求七路持续压黑两秒。
+    bool valid() const {
+        return dist >= 150 && dist <= 350 && t1 >= 100 && t1 <= 900 &&
+               t2 >= 100 && t2 <= 900 && t3 >= 300 && t3 <= 3200 &&
+               search >= 25 && search <= 150;
+    }
+    float warningMm() const { return dist + 80.0f; }
+};
+constexpr float US_STOP_MM = 80.0f;
+constexpr float US_MANEUVER_SPEED = 0.28f; // 仅定时绕行和扫线，不限制正常循迹速度
+constexpr int US_TURN_PWM = 100;
+constexpr float US_SEEK_MS = 1100.0f;
+constexpr float US_RETRY_MS = 650.0f;
+constexpr float US_SETTLE_MS = 180.0f;
+constexpr float US_RECOVER_LIMIT_MS = 2600.0f;
+#endif
+#define AVOID_RECOVER_CONFIRM_FRAMES 12  // 以 5 ms 控制周期连续确认约 60 ms
+#define SEARCH_STEER (LINE_FOLLOW_PROFILE ? 370 : 250)
+
+// 两个循迹环境均要求五路持续压黑两秒，双超声还需通过前方测距检查。
 #define ARM_WAIT_MS 2000
-#define LINE_FOLLOW_START_BLACK_N (LINE_FOLLOW_ONLY ? 5 : 7)
+#define LINE_FOLLOW_START_BLACK_N 5
 #define START_V_MAX (LINE_FOLLOW_PROFILE ? 0.12f : 0.35f)
 #define RACE_ACCEL_CENTER_MS 400  // 过线后，黑线连续居中才开放比赛直行档。
 #define RACE_ACCEL_CENTER_MM (0.5f * GRAY_PITCH_MM)
@@ -155,13 +179,13 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define START_CLEAR_TIMEOUT_MS 9000
 #define START_GAP_MS 550      // 离开横线后，允许短暂的白底间隙
 #define START_OBSTACLE_MS 100 // 过滤计时门等短脉冲，持续有障碍则暂停起步
-#define LOST_CONFIRM_MS (LINE_FOLLOW_ONLY ? 60 : 45) // 超过该时长才进入 LOST，5 ms 周期下纯循迹第 65 ms 进入
+#define LOST_CONFIRM_MS (LINE_FOLLOW_PROFILE ? 60 : 45) // 5 ms 周期下循迹档第 65 ms 进入
 #define RACE_KEEP_TURN_MS 250  // 短暂丢线时延续最近一次窄线方向。
-#define LOST_REVERSE_MS (LINE_FOLLOW_ONLY ? 1450 : 900)
+#define LOST_REVERSE_MS (LINE_FOLLOW_PROFILE ? 1450 : 900)
 #define LOST_GIVEUP_MS 9000
 
 #define LINE_FOLLOW_START_RETRY_MS 4000
-#define LINE_FOLLOW_LOST_GIVEUP_MS (LINE_FOLLOW_ONLY ? 2800 : 1800)
+#define LINE_FOLLOW_LOST_GIVEUP_MS 2800
 #define LINE_FOLLOW_FINISH_ARM_MS 2200  // 离开待起步状态后，暂不把宽黑区计入终点。
 #define LINE_FOLLOW_FINISH_NARROW_MS 100  // 等待结束后，在连续窄线上开放终点判定。
 

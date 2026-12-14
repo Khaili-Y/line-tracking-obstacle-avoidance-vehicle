@@ -23,10 +23,13 @@ public:
 
     void  begin();
     void  reset();
-    Cmd   update(const LineInfo& line, float dL, float dR, float dt);
+    Cmd   update(const LineInfo& line, float dL, float dR, float dt, bool range_ready = true);
 
     State state() const { return st_; }
     const char* stateName() const;
+    bool trackingDrive() const {
+        return LINE_FOLLOW_PROFILE && (st_ == ST_TRACK || st_ == ST_LOST);
+    }
 
     Tracker& tracker() { return trk_; }
     Avoider& avoider() { return avo_; }
@@ -42,7 +45,13 @@ private:
     Cmd updateStart(const LineInfo& line, float dt);
     Cmd trackLine(float pos_mm, float dt, float speed_scale = 1.0f);
     bool acceptTrackPosition(const LineInfo& line, float& pos_mm);
+#if USE_ULTRASONIC
+    Cmd sonarDrive() const;
+    bool sonar_hold_ = false;
+    float sonar_clear_ms_ = 0;
+#else
     Cmd avoidanceSteer(const LineInfo& line, float dt);
+#endif
     Cmd raceRecoverTurn();
     Cmd searchSteer(float dir, float v);
     Cmd searchLostLine(float dir);

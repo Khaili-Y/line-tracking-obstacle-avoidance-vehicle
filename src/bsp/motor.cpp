@@ -82,7 +82,7 @@ void Motor::sendFrame(bool force) {
     ++frames_;
 }
 
-void Motor::set(int16_t left, int16_t right, bool compensate_deadzone) {
+void Motor::set(int16_t left, int16_t right, bool compensate_deadzone, bool timed_turn) {
     output_mask_ = 0x0f;
     if (left == 0 && right == 0) {
         brake();
@@ -106,6 +106,10 @@ void Motor::set(int16_t left, int16_t right, bool compensate_deadzone) {
         pwm_l_ = cruising && cur_l_ > 0 ? cur_l_ : mapDeadzone(cur_l_);
         pwm_r_ = cruising && cur_r_ > 0 ? cur_r_ : mapDeadzone(cur_r_);
         applySumLimit(pwm_l_, pwm_r_);
+    } else if (timed_turn) {
+        // 定时绕障的两侧用同一斜率，避免内轮升速比外轮降速慢，吃掉回正时间。
+        pwm_l_ = cur_l_ = slewTrack(cur_l_, left, sent_l_, LINE_FOLLOW_TURN_SLEW);
+        pwm_r_ = cur_r_ = slewTrack(cur_r_, right, sent_r_, LINE_FOLLOW_TURN_SLEW);
     } else {
         pwm_l_ = cur_l_ = slew(cur_l_, left);
         pwm_r_ = cur_r_ = slew(cur_r_, right);

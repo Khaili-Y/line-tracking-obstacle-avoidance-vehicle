@@ -1,6 +1,103 @@
 #include "app/avoider.h"
 #include "algo/pid.h"
 
+#if USE_ULTRASONIC
+void Avoider::cancel() {
+    phase_ = PH_NONE;
+    side_ = 0;
+    elapsed_ms_ = seek_ms_ = 0;
+    retry_ = false;
+    resetRecoveryConfirmation();
+}
+
+void Avoider::trigger(int8_t obstacle_side) {
+    cancel();
+    side_ = obstacle_side > 0 ? 1 : -1;
+    phase_ = PH_OUT;
+}
+
+void Avoider::resetRecoveryConfirmation() {
+    frames_ = 0;
+    candidate_ = false;
+    centered_ms_ = 0;
+    if (phase_ == PH_CENTER) phase_ = PH_SEEK;
+}
+
+const char* Avoider::phaseName() const {
+    switch (phase_) {
+        case PH_OUT:   return "OUT";
+        case PH_ALIGN: return "ALIGN";
+        case PH_PASS:  return "PASS";
+        case PH_SEEK:  return candidate_ ? "CATCH" : (retry_ ? "RETRY" : "SEEK");
+        case PH_CENTER:return "CENTER";
+        case PH_TIMEOUT:return "AVOID_TIMEOUT";
+        default: return "TRACK";
+    }
+}
+
+int Avoider::steer() const {
+    if (phase_ == PH_OUT) return -side_ * US_TURN_PWM;
+    if (phase_ == PH_ALIGN) return side_ * US_TURN_PWM;
+    if (phase_ == PH_SEEK) {
+        const int strength = candidate_ ? params.search / 3 : params.search;
+        return (retry_ ? -side_ : side_) * strength;
+    }
+    return 0;
+}
+
+void Avoider::update(const LineInfo& line, float dt) {
+    if (!active() || timedOut()) return;
+    const float ms = dt * 1000.0f;
+    elapsed_ms_ += ms;
+    if (phase_ == PH_OUT || phase_ == PH_ALIGN || phase_ == PH_PASS) {
+        const float duration = phase_ == PH_OUT ? params.t1 :
+                               phase_ == PH_ALIGN ? params.t2 : params.t3;
+        if (elapsed_ms_ < duration) return;
+        elapsed_ms_ -= duration;
+        phase_ = phase_ == PH_OUT ? PH_ALIGN : phase_ == PH_ALIGN ? PH_PASS : PH_SEEK;
+        if (phase_ != PH_SEEK) return;
+    }
+
+    // 捕获后再次丢线也不重置回线预算，避免因反复误识别无限扫线。
+    if (elapsed_ms_ >= US_RECOVER_LIMIT_MS) {
+        phase_ = PH_TIMEOUT;
+        return;
+    }
+    const bool continuous = !frames_ || fabsf(line.pos_mm - last_mm_) <= GRAY_PITCH_MM;
+    const bool narrow = line.narrow && line.active >= 2 && continuous;
+    if (phase_ == PH_CENTER) {
+        if (narrow) {
+            last_mm_ = line.pos_mm;
+            centered_ms_ = fabsf(last_mm_) <= GRAY_PITCH_MM ? centered_ms_ + ms : 0;
+            if (centered_ms_ >= US_SETTLE_MS) phase_ = PH_NONE;
+            return;
+        }
+        resetRecoveryConfirmation();
+    }
+
+    // 第一轮应从障碍侧见线；反扫时允许从任意一侧重新捕获。
+    const bool expected = retry_ || frames_ || line.pos_mm * side_ >= -0.5f * GRAY_PITCH_MM;
+    candidate_ = expected && line.narrow && continuous;
+    if (narrow && expected) {
+        last_mm_ = line.pos_mm;
+        if (++frames_ >= AVOID_RECOVER_CONFIRM_FRAMES) {
+            phase_ = PH_CENTER;
+            return;
+        }
+    } else {
+        frames_ = 0;  // 单探头只减小差速，不足以确认主线。
+    }
+    seek_ms_ += ms;
+    if (seek_ms_ >= (retry_ ? US_RETRY_MS : US_SEEK_MS) && !frames_) {
+        if (retry_) phase_ = PH_TIMEOUT;
+        else {
+            retry_ = true;
+            seek_ms_ = 0;
+            candidate_ = false;
+        }
+    }
+}
+#else
 static float moveToward(float cur, float target, float max_step) {
     float d = target - cur;
     if (d >  max_step) d =  max_step;
@@ -103,3 +200,4 @@ void Avoider::update(const LineInfo& line, float dt) {
             break;
     }
 }
+#endif

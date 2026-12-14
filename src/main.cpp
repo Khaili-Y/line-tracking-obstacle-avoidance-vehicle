@@ -10,6 +10,9 @@
 #include "bsp/battery.h"
 #include "algo/line_pos.h"
 #include "app/fsm.h"
+#if USE_ULTRASONIC
+#include <Preferences.h>
+#endif
 #if LINE_FOLLOW_ONLY
 #include "app/run_log.h"
 static RunLog g_run_log;
@@ -42,7 +45,9 @@ static bool     g_tele    = true;
 static float g_kp     = KP_DEFAULT;
 static float g_kd     = KD_DEFAULT;
 static float g_v      = V_BASE_DEFAULT;
+#if !USE_ULTRASONIC
 static float g_shift  = AVOID_SHIFT_MM;
+#endif
 static float g_trim_l = MOTOR_TRIM_L;
 static float g_trim_r = MOTOR_TRIM_R;
 
@@ -54,7 +59,9 @@ static bool g_command_overflow = false;
 static void applyParams() {
     g_fsm.tracker().setGains(g_kp, g_kd);
     g_fsm.tracker().setBaseSpeed(g_v);
+#if !USE_ULTRASONIC
     g_fsm.avoider().setShiftMm(g_shift);
+#endif
     g_motor.setTrim(g_trim_l, g_trim_r);
 }
 
@@ -129,6 +136,61 @@ static void dbgHelp() {
 }
 #endif
 
+#if USE_ULTRASONIC
+static void printAvoidParams() {
+    const auto& p = g_fsm.avoider().params;
+    Serial.printf("# dist=%u mm warn=%.0f mm t1=%u t2=%u t3=%u ms search=%u pwm\n",
+                  p.dist, p.warningMm(), p.t1, p.t2, p.t3, p.search);
+}
+
+static bool storeAvoidParams(bool write) {
+    Preferences nvs;
+    if (!nvs.begin("silk-avoid", !write)) return false;
+    auto& p = g_fsm.avoider().params;
+    AvoidParams saved;
+    bool ok;
+    if (write) {
+        ok = nvs.putBytes("params1", &p, sizeof(p)) == sizeof(p);
+    } else {
+        ok = nvs.getBytes("params1", &saved, sizeof(saved)) == sizeof(saved) && saved.valid();
+        if (ok) p = saved;
+    }
+    nvs.end();
+    return ok;
+}
+
+static bool avoidTuningAllowed() {
+    if (g_paused && g_test_channel >= 4
+#if DEBUG_CMDS
+        && !g_manual
+#endif
+    ) return true;
+    Serial.println("# stop before tuning avoidance");
+    return false;
+}
+
+static bool tuneAvoid(const char* name, float value) {
+    auto next = g_fsm.avoider().params;
+    uint16_t* field = nullptr;
+    if (!strcmp(name, "dist")) field = &next.dist;
+    else if (!strcmp(name, "t1")) field = &next.t1;
+    else if (!strcmp(name, "t2")) field = &next.t2;
+    else if (!strcmp(name, "t3")) field = &next.t3;
+    else if (!strcmp(name, "search")) field = &next.search;
+    else return false;
+    if (!avoidTuningAllowed()) return true;
+    if (value >= 0 && value <= 3200 && value == floorf(value)) *field = uint16_t(value);
+    else *field = 0;
+    if (!next.valid()) {
+        Serial.println("# integers: dist 150..350, t1/t2 100..900, t3 300..3200, search 25..150");
+        return true;
+    }
+    g_fsm.avoider().params = next;
+    printAvoidParams();
+    return true;
+}
+#endif
+
 static void execCmd(const char* s) {
     if (!strcmp(s, "calw")) {
         stopRun();
@@ -153,8 +215,13 @@ static void execCmd(const char* s) {
     } else if (!strcmp(s, "start")) {
         startRun();
     } else if (!strcmp(s, "get")) {
+#if USE_ULTRASONIC
+        printAvoidParams();
+        Serial.printf("# kp=%.3f kd=%.3f v=%.3f cal=%d nvs=%d\n", g_kp, g_kd, g_v,
+#else
         Serial.printf("# kp=%.3f kd=%.3f v=%.3f shift=%.1f cal=%d nvs=%d\n",
                       g_kp, g_kd, g_v, g_shift,
+#endif
                       g_gray.calibrated() ? 1 : 0, g_gray.loadedFromNvs() ? 1 : 0);
         Serial.printf("# triml=%.3f trimr=%.3f pwm_cap=%d batt=%.2fV comp=%.3f\n",
                       g_trim_l, g_trim_r, MOTOR_MAX_PWM,
@@ -163,6 +230,16 @@ static void execCmd(const char* s) {
                       PIN_MOTOR_TX, PIN_MOTOR_RX, MOTOR_UART_BAUD);
 #if LINE_FOLLOW_ONLY
         if (g_paused || g_fsm.finished() || g_fsm.state() == Fsm::ST_ARM) RunLog::print();
+#endif
+#if USE_ULTRASONIC
+    } else if (!strcmp(s, "saveavoid")) {
+        if (!avoidTuningAllowed()) return;
+        Serial.println(storeAvoidParams(true) ? "# avoidance saved" : "# avoidance save failed");
+    } else if (!strcmp(s, "resetavoid")) {
+        if (!avoidTuningAllowed()) return;
+        g_fsm.avoider().params = AvoidParams{};
+        printAvoidParams();
+        Serial.println("# defaults in RAM; saveavoid to keep");
 #endif
 #if DEBUG_CMDS
     } else if (!strncmp(s, "test ", 5)) {
@@ -185,19 +262,24 @@ static void execCmd(const char* s) {
         char name[12], extra;
         float val;
         if (sscanf(s + 4, "%11s %f %c", name, &val, &extra) != 2 || !isfinite(val)) {
-            Serial.println("# usage: set kp 2.5 | kd 0.025 | v 0.50 | shift 108.5");
+            Serial.println("# usage: set kp 2.5 | kd 0.025 | v 0.25");
             Serial.println("#        set triml 1.03 | trimr 0.97");
             return;
         }
+#if USE_ULTRASONIC
+        if (tuneAvoid(name, val)) return;
+#endif
         if (!strcmp(name, "v")) {
-            g_v = val = clampf(val, 0.0f, USE_ULTRASONIC ? US_CRUISE_MAX : 1.0f);
+            g_v = val = clampf(val, 0.0f, 1.0f);
             if (g_v == 0.0f) stopRun();
         } else if (!strcmp(name, "kp")) {
             g_kp = val = clampf(val, 0.0f, 20.0f);
         } else if (!strcmp(name, "kd")) {
             g_kd = val = clampf(val, 0.0f, 1.0f);
+#if !USE_ULTRASONIC
         } else if (!strcmp(name, "shift")) {
             g_shift = val = clampf(val, 0.0f, 180.0f);
+#endif
         } else if (!strcmp(name, "triml")) {
             g_trim_l = val = clampf(val, 0.70f, 1.30f);
         } else if (!strcmp(name, "trimr")) {
@@ -225,13 +307,13 @@ static void execCmd(const char* s) {
                       g_gray.whiteMask(), g_gray.blackMask());
     } else if (!strcmp(s, "ir") || (USE_ULTRASONIC && !strcmp(s, "sonar"))) {
         const float left = g_range.readMm(0), right = g_range.readMm(1);
-        if (USE_ULTRASONIC) {
-            Serial.printf("# sonar L=%.0f R=%.0f (mm; 9999=no echo; trigger=%.0f)\n",
-                          left, right, RANGE_TRIGGER_MM);
-        } else {
+#if USE_ULTRASONIC
+        Serial.printf("# sonar L=%.0f R=%.0f (mm; 9999=no echo; trigger=%u; ready=%d)\n",
+                      left, right, g_fsm.avoider().params.dist, g_range.ready());
+#else
             Serial.printf("# ir L=%.0f R=%.0f  (hit=%d, none=%d)\n",
                           left, right, (int)IR_DETECT_MM, (int)IR_NO_TARGET);
-        }
+#endif
     } else if (!strcmp(s, "batt")) {
 #if BATT_SENSE_ENABLE
         g_batt.poll(millis());
@@ -305,7 +387,7 @@ static void handleSerial() {
     }
 }
 
-// BOOT 短按启停；纯循迹自动起步时，BOOT 只用于停车。
+// 两个循迹环境自动起步，BOOT 只用于停车。
 static void handleButton() {
     static bool observed = false;
     static bool pressed = false;
@@ -326,7 +408,7 @@ static void handleButton() {
         return;
     }
 #endif
-    if (LINE_FOLLOW_ONLY || g_test_channel < 4) stopRun();
+    if (LINE_FOLLOW_PROFILE || g_test_channel < 4) stopRun();
     else if (g_paused || g_fsm.finished()) startRun();
     else stopRun();
 }
@@ -366,15 +448,18 @@ void setup() {
     g_range.begin();
     g_batt.begin();
     g_fsm.begin();
+#if USE_ULTRASONIC
+    Serial.println(storeAvoidParams(false) ? "# avoidance loaded" : "# avoidance defaults");
+    Serial.println("# stop then set dist/t1/t2/t3/search; saveavoid / resetavoid");
+    printAvoidParams();
+#endif
     applyParams();
-    g_paused = !LINE_FOLLOW_ONLY || !g_gray.calibrated();
+    g_paused = !LINE_FOLLOW_PROFILE || !g_gray.calibrated();
 
     Serial.println("# silk-car: start / stop / get; optional calw / calb / save");
-    if (LINE_FOLLOW_ONLY) {
-        Serial.printf("# line follow only: at least %d sensors on black for 2 s to auto-start; finish stripe or BOOT stops\n",
-                      LINE_FOLLOW_START_BLACK_N);
-    } else if (USE_ULTRASONIC) {
-        Serial.printf("# ultrasonic: paused; BOOT or start; hold %d black sensors for 2 s\n",
+    if (LINE_FOLLOW_PROFILE) {
+        Serial.printf("# %s: at least %d sensors on black for 2 s to auto-start; finish stripe or BOOT stops\n",
+                      USE_ULTRASONIC ? "ultrasonic (clear path required)" : "line follow only",
                       LINE_FOLLOW_START_BLACK_N);
     }
     if (g_gray.loadedFromNvs()) {
@@ -451,7 +536,7 @@ void loop() {
 #if LINE_FOLLOW_ONLY
         const auto before = g_fsm.state();
 #endif
-        const Fsm::Cmd cmd = g_fsm.update(line, dL, dR, dt);
+        const Fsm::Cmd cmd = g_fsm.update(line, dL, dR, dt, g_range.ready());
         int16_t l = cmd.left;
         int16_t r = cmd.right;
 
@@ -464,8 +549,7 @@ void loop() {
             r = (int16_t)lroundf((float)r * k);
         }
         const auto state = g_fsm.state();
-        const bool compensate_deadzone = LINE_FOLLOW_ONLY && (state == Fsm::ST_TRACK || state == Fsm::ST_LOST);
-        g_motor.set(l, r, compensate_deadzone);
+        g_motor.set(l, r, g_fsm.trackingDrive(), USE_ULTRASONIC && state == Fsm::ST_AVOID);
 #if LINE_FOLLOW_ONLY
         g_run_log.sample(before, g_fsm, line, g_motor, g_v);
 #endif

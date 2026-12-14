@@ -1,19 +1,7 @@
 #include "algo/tracker.h"
 #include "config.h"
 
-#if USE_ULTRASONIC
-// 单路和相邻两路的离散跳变可能把 15 mm 和 20 mm 交替读出。
-// 内轮先减到零，在这段需求区间保持零指令，再逐渐反转。
-constexpr float LINE_FOLLOW_COAST_BEGIN = 0.60f;
-constexpr float LINE_FOLLOW_COAST_END = 0.65f;
-constexpr float TIGHT_TURN_BEGIN = 0.34f;
-constexpr float TIGHT_INSIDE_FORWARD_REDUCTION = 0.30f;
-constexpr float TIGHT_OUTSIDE_MAX_RATIO = 1.40f;
-constexpr float TIGHT_REVERSE_MAX_RATIO = 0.82f;
-constexpr float TIGHT_REVERSE_RAMP_BOOST = 0.60f;
-#endif
-
-#if LINE_FOLLOW_ONLY
+#if LINE_FOLLOW_PROFILE
 constexpr float LINE_FOLLOW_STEER_DEADBAND = 0.025f;
 constexpr float LINE_FOLLOW_CONFIRM_S = 0.045f;
 constexpr float LINE_FOLLOW_TRANSIENT_STEER_REDUCTION = 0.55f;
@@ -63,7 +51,7 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
     const float e = pos_mm - offset_mm;
 
     float measured = e;
-#if LINE_FOLLOW_ONLY
+#if LINE_FOLLOW_PROFILE
     const bool same_side = race_pace && e * prev_e_ > 0.0f;
     const bool near_center = fabsf(e) < LINE_FOLLOW_TIGHT_START_MM &&
                              fabsf(prev_e_) < LINE_FOLLOW_TIGHT_START_MM;
@@ -81,7 +69,7 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
     prev_e_ = e;
     filtered_e_ = measured;
 
-#if LINE_FOLLOW_ONLY
+#if LINE_FOLLOW_PROFILE
     if (race_pace) {
         const int16_t drive = clamp_i16(straight(base_v_ * speed_scale).left, 0, MOTOR_SUM_MAX / 2);
         if (drive == 0) return {0, 0};
@@ -169,32 +157,6 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
         if (cruise <= 0) return {0, 0};
 
         const float demand = fabsf(u) / STEER_MAX;
-#if USE_ULTRASONIC
-        // 直道按驱动的总 PWM 预算预留余量。
-        const int16_t drive = clamp_i16(cruise, 0, MOTOR_SUM_MAX / 2);
-        constexpr float deadband = TURN_DEADBAND_DEMAND;
-        if (demand <= deadband) return {drive, drive};
-
-        const float gentle = clampf((demand - deadband) / (TURN_SHARP_DEMAND - deadband), 0.0f, 1.0f);
-        const float sharp = clampf((demand - TURN_SHARP_DEMAND) /
-                                   (1.0f - TURN_SHARP_DEMAND), 0.0f, 1.0f);
-        const float coast = clampf((demand - TURN_SHARP_DEMAND) /
-                                   (LINE_FOLLOW_COAST_BEGIN - TURN_SHARP_DEMAND), 0.0f, 1.0f);
-        const float reverse = clampf((demand - LINE_FOLLOW_COAST_END) /
-                                     (1.0f - LINE_FOLLOW_COAST_END), 0.0f, 1.0f);
-
-        const float outside_ratio = 1.0f + (GENTLE_OUTSIDE_RATIO - 1.0f) * gentle +
-                                    (TIGHT_OUTSIDE_MAX_RATIO - GENTLE_OUTSIDE_RATIO) * sharp;
-        // 从缓弯末段就多收一点内轮，急弯仍经过零档，避免相邻探头跳变时来回反转。
-        const float tight_entry = clampf((demand - TIGHT_TURN_BEGIN) /
-                                         (TURN_SHARP_DEMAND - TIGHT_TURN_BEGIN), 0.0f, 1.0f);
-        const float forward_ratio = (1.0f - (1.0f - GENTLE_INSIDE_MIN) * gentle) *
-                                    (1.0f - TIGHT_INSIDE_FORWARD_REDUCTION * tight_entry) * (1.0f - coast);
-        const float reverse_ramp = reverse + TIGHT_REVERSE_RAMP_BOOST * reverse * (1.0f - reverse);
-        const float inside_ratio = forward_ratio - TIGHT_REVERSE_MAX_RATIO * reverse_ramp;
-        const int16_t outside = clamp_i16((int)lroundf(drive * outside_ratio), 0, MOTOR_MAX_PWM);
-        const int16_t inside = (int16_t)lroundf(drive * inside_ratio);
-#else
         // 比赛模式在急弯维持驱动保底，兼顾过起始带的低速阶段。
         int16_t outside = cruise;
         int16_t inside  = cruise;
@@ -222,7 +184,6 @@ Tracker::Cmd Tracker::step(float pos_mm, float offset_mm, float speed_scale, flo
             inside  = -clamp_i16(rev_scaled > SHARP_REVERSE_FLOOR ? rev_scaled : SHARP_REVERSE_FLOOR,
                                  0, MOTOR_MAX_PWM);
         }
-#endif
         return u >= 0.0f ? Cmd{outside, inside} : Cmd{inside, outside};
     }
 

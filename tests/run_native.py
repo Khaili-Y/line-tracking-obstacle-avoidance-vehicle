@@ -29,6 +29,9 @@ def main():
     groups["test_motor_release"] = groups["test_motor_bench"]
     groups["test_line_follow"] = ["tests/native_app/test_line_follow.cpp", *groups["test_motor_bench"][1:]]
     groups["test_ultrasonic"] = ["tests/native_app/test_ultrasonic.cpp", *groups["test_motor_bench"][1:]]
+    groups["parity_line"] = ["tests/native_app/test_line_parity.cpp", *groups["test_motor_bench"][1:]]
+    groups["parity_sonar"] = groups["parity_line"]
+    traces = {}
     flags = ["-std=c++11", "-Wall", "-Wextra", "-Itests/native", "-Isrc"]
     if sys.platform == "win32":
         flags += ["-static-libgcc", "-static-libstdc++"]
@@ -38,12 +41,21 @@ def main():
         options = ["-Itests/native_app", *flags, "-std=c++17"] if sources[0].startswith("tests/native_app/") else flags
         if name == "test_motor_release":
             options += ["-DDEBUG_CMDS=0"]
-        if name == "test_line_follow":
+        if name in ("test_line_follow", "parity_line"):
             options += ["-DLINE_FOLLOW_ONLY=1"]
-        if name == "test_ultrasonic":
+        if name in ("test_ultrasonic", "parity_sonar"):
             options += ["-DUSE_ULTRASONIC=1"]
         subprocess.run([compiler, *options, *sources, "-o", str(executable)], cwd=root, check=True)
-        subprocess.run([str(executable)], cwd=root, check=True)
+        if name.startswith("parity_"):
+            traces[name] = subprocess.check_output([str(executable)], cwd=root).splitlines()
+        else:
+            subprocess.run([str(executable)], cwd=root, check=True)
+    if traces["parity_line"] != traces["parity_sonar"]:
+        for tick, (line, sonar) in enumerate(zip(traces["parity_line"], traces["parity_sonar"])):
+            if line != sonar:
+                raise SystemExit(f"Mismatch at tick {tick}: line={line}, ultrasonic={sonar}")
+        raise SystemExit("Line and sonar traces have different lengths")
+    print(f'PASS: same unobstructed states and motor outputs for {len(traces["parity_line"])} ticks')
 
 
 if __name__ == "__main__":

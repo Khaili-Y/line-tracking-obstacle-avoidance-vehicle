@@ -3,7 +3,35 @@
 #include "config.h"
 #include "algo/line_pos.h"
 
-/* 避障：横向让位三段式
+#if USE_ULTRASONIC
+// 超声版的方向在触发时锁定。只有回线阶段允许灰度改变动作。
+class Avoider {
+public:
+    enum Phase : uint8_t { PH_NONE, PH_OUT, PH_ALIGN, PH_PASS, PH_SEEK, PH_CENTER, PH_TIMEOUT };
+    AvoidParams params;
+    void trigger(int8_t obstacle_side);
+    void cancel();
+    void update(const LineInfo& line, float dt);
+    void resetRecoveryConfirmation();
+    Phase phase() const { return phase_; }
+    const char* phaseName() const;
+    bool timedOut() const { return phase_ == PH_TIMEOUT; }
+    bool active() const { return phase_ != PH_NONE; }
+    int side() const { return side_; }
+    int steer() const;  // 正值为右转，负值为左转。
+private:
+    Phase phase_ = PH_NONE;
+    int side_ = 0;
+    float elapsed_ms_ = 0;
+    float seek_ms_ = 0;
+    float centered_ms_ = 0;
+    float last_mm_ = 0;
+    uint8_t frames_ = 0;
+    bool candidate_ = false;
+    bool retry_ = false;
+};
+#else
+/* 红外避障：横向让位三段式
  *
  *   障碍在右 → 车向左让（offset 为正，控制目标变成 pos ≈ +shift_mm_）
  *   障碍在左 → 车向右让
@@ -46,3 +74,4 @@ private:
     uint8_t recovery_frames_ = 0;
     float recovery_pos_mm_ = 0.0f;
 };
+#endif

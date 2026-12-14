@@ -6,7 +6,7 @@
 class Motor {
 public:
     void begin();
-    void set(int16_t left, int16_t right, bool compensate_deadzone = false);
+    void set(int16_t left, int16_t right, bool compensate_deadzone = false, bool timed_turn = false);
     void setWheel(uint8_t channel, int16_t pwm);
     void brake();
 

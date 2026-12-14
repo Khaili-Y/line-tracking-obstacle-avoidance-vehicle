@@ -51,6 +51,7 @@ void RangeSensor::poll() {
         const float mm = pulse * mm_per_echo_us;
         distance_[captured_side] = pulse > 0 && mm <= 4500.0f ? fmaxf(mm, 20.0f) : IR_NO_TARGET;
         sampled_us_[captured_side] = now;
+        completed_[captured_side] = true;
     }
 
     if (started_ && age < US_SLOT_US) return;
@@ -62,6 +63,7 @@ void RangeSensor::poll() {
         // 高电平尚未释放：跳过这个时隙，不把旧脉冲误当作本次测距。
         distance_[side] = IR_NO_TARGET;
         sampled_us_[side] = started_us_;
+        completed_[side] = false;
         return;
     }
 
