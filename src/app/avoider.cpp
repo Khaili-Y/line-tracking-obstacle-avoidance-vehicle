@@ -6,102 +6,87 @@ void Avoider::cancel() {
     phase_ = PH_NONE;
     side_ = 0;
     elapsed_ms_ = seek_ms_ = 0;
-    white_ms_ = 0;
-    saw_edge_ = false;
-    started_centered_ = false;
-    turn_scale_ = pass_scale_ = 1;
     retry_ = false;
     resetRecoveryConfirmation();
 }
 
-void Avoider::trigger(int8_t obstacle_side, const LineInfo& line) {
+void Avoider::trigger(int8_t obstacle_side) {
     cancel();
     side_ = obstacle_side > 0 ? 1 : -1;
-    started_centered_ = line.narrow && fabsf(line.pos_mm) <= 0.5f * GRAY_PITCH_MM;
-    saw_edge_ = line.narrow && line.pos_mm * side_ >= US_EDGE_MM;
-    phase_ = PH_OUT;
+    phase_ = PH_BRAKE;
 }
 
 void Avoider::resetRecoveryConfirmation() {
+    if (waitingClear()) elapsed_ms_ = 0;
     frames_ = 0;
     candidate_ = false;
 }
 
 const char* Avoider::phaseName() const {
     switch (phase_) {
-        case PH_OUT:   return "OUT";
+        case PH_BRAKE: return "BRAKE";
+        case PH_PIVOT: return "PIVOT";
+        case PH_CLEAR: return "PIVOT_WAIT";
         case PH_DIAGONAL: return "DIAGONAL";
         case PH_ALIGN: return "ALIGN";
         case PH_PASS:  return "PASS";
         case PH_SEEK:  return candidate_ ? "CATCH" : (retry_ ? "RETRY" : "SEEK");
         case PH_TIMEOUT:return "AVOID_TIMEOUT";
-        case PH_NO_SHIFT:return "NO_SHIFT";
         default: return "TRACK";
     }
 }
 
 int Avoider::steer() const {
-    if (phase_ == PH_OUT) return -side_ * (US_OUTER_PWM / 2);
-    if (phase_ == PH_ALIGN) return side_ * (US_OUTER_PWM / 2);
+    if (phase_ == PH_PIVOT) return -side_ * US_PIVOT_PWM;
+    if (phase_ == PH_ALIGN) return side_ * US_PIVOT_PWM;
     if (phase_ == PH_SEEK) {
-        const int strength = candidate_ ? params.search / 3 : params.search;
+        // 先快速转向主线，再保持斜向接近，避免持续大差速兜圈。见线立即收小差速。
+        const bool gentle = candidate_ || (!retry_ && seek_ms_ >= US_SEEK_TURN_MS);
+        const int strength = gentle ? params.search / 6 : params.search;
         return (retry_ ? -side_ : side_) * strength;
     }
     return 0;
 }
 
-void Avoider::update(const LineInfo& line, float dt) {
+void Avoider::update(const LineInfo& line, float dt, bool front_clear) {
     if (!active() || timedOut()) return;
     const float ms = dt * 1000.0f;
     elapsed_ms_ += ms;
-    if (phase_ == PH_OUT) {
-        // 右障左让时黑线应先向右移动。全白本身不能证明已成功让位。
-        if (line.narrow) saw_edge_ = line.pos_mm * side_ >= US_EDGE_MM;
-        white_ms_ = line.lost && saw_edge_ ? white_ms_ + ms : 0;
-        // 只在居中起绕时估计响应快慢，以免把原本就在外缘的弯线当成快速横移。
-        // 主机模型的居中至全白时间约 220–320 ms。仅缩短时间，不延长用户设的上限。
-        if (started_centered_ && white_ms_ >= US_DEPART_MS) {
-            const float exit_ms = elapsed_ms_ - white_ms_ + ms;
-            const float response = clampf((exit_ms - 220.0f) / 100.0f, 0.0f, 1.0f);
-            turn_scale_ = (380.0f + 200.0f * response) / 600.0f;
-            pass_scale_ = (1200.0f + 1000.0f * response) / 2200.0f;
-            started_centered_ = false;
-        }
-        if (elapsed_ms_ < params.t1 * turn_scale_) return;
-        if (white_ms_ < US_DEPART_MS) {
-            phase_ = PH_NO_SHIFT;
-            return;
-        }
-        elapsed_ms_ -= params.t1 * turn_scale_;
-        phase_ = PH_DIAGONAL;
+    // 每次切换从实际发出本段指令起计时。制动和等回波的时间不挤占转向。
+    const Phase previous = phase_;
+    switch (phase_) {
+        case PH_BRAKE:
+            if (elapsed_ms_ < US_BRAKE_MS) return;
+            phase_ = PH_PIVOT;
+            break;
+        case PH_PIVOT:
+            if (elapsed_ms_ < params.t1) return;
+            phase_ = PH_CLEAR;
+            break;
+        case PH_CLEAR:
+            // 两个探头各有一次刷新机会。单次空回波不能直接放行。
+            if (!front_clear) elapsed_ms_ = 0;
+            if (elapsed_ms_ < US_CLEAR_MS) return;
+            phase_ = PH_DIAGONAL;
+            break;
+        case PH_DIAGONAL:
+            if (elapsed_ms_ < params.gap) return;
+            phase_ = PH_ALIGN;
+            break;
+        case PH_ALIGN:
+            if (elapsed_ms_ < US_CHANGE_MS + params.t2) return;
+            phase_ = PH_PASS;
+            break;
+        case PH_PASS:
+            // 原地转动、斜行、通过时看到的黑线可能还是起绕处的线。
+            if (elapsed_ms_ < US_CHANGE_MS + params.t3) return;
+            phase_ = PH_SEEK;
+            break;
+        default: break;
     }
-    if (phase_ == PH_DIAGONAL) {
-        // 先沿让位后的航向多走一小段，车身获得侧向余量后再反打回正。
-        if (elapsed_ms_ < params.gap * turn_scale_) return;
-        elapsed_ms_ -= params.gap * turn_scale_;
-        phase_ = PH_ALIGN;
-        return;
-    }
-    if (phase_ == PH_ALIGN) {
-        if (elapsed_ms_ < params.t2 * turn_scale_) return;
-        elapsed_ms_ -= params.t2 * turn_scale_;
-        phase_ = PH_PASS;
-    }
-    if (phase_ == PH_PASS) {
-        // 通过时主线可能随弯道提前返回。连续窄线可提前接管，单帧黑点不缩短通过时间。
-        if (elapsed_ms_ < params.t3 * pass_scale_) {
-            const bool near_previous = !frames_ || fabsf(line.pos_mm - last_mm_) <= GRAY_PITCH_MM;
-            if (!line.narrow || line.active < 2 || !near_previous) {
-                frames_ = 0;
-                return;
-            }
-            last_mm_ = line.pos_mm;
-            if (++frames_ < AVOID_RECOVER_CONFIRM_FRAMES) return;
-            phase_ = PH_NONE;
-            return;
-        }
-        elapsed_ms_ -= params.t3 * pass_scale_;
-        phase_ = PH_SEEK;
+    if (phase_ != previous) {
+        elapsed_ms_ = 0;
+        if (phase_ != PH_SEEK) return;
     }
 
     // 反复出现短暂候选时也要限制搜索总时长。
@@ -111,10 +96,9 @@ void Avoider::update(const LineInfo& line, float dt) {
     }
     const bool continuous = !frames_ || fabsf(line.pos_mm - last_mm_) <= GRAY_PITCH_MM;
     const bool narrow = line.narrow && line.active >= 2 && continuous;
-    // 第一轮应从障碍侧见线；反扫时允许从任意一侧重新捕获。
-    const bool expected = retry_ || frames_ || line.pos_mm * side_ >= -0.5f * GRAY_PITCH_MM;
-    candidate_ = expected && line.narrow && continuous;
-    if (narrow && expected) {
+    // 已走完通过段，弯道主线可能已越过车头中心。两侧都要求连续窄线。
+    candidate_ = line.narrow && continuous;
+    if (narrow) {
         last_mm_ = line.pos_mm;
         if (++frames_ >= AVOID_RECOVER_CONFIRM_FRAMES) {
             phase_ = PH_NONE;

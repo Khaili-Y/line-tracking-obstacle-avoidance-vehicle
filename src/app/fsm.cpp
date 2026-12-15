@@ -40,6 +40,9 @@ void Fsm::reset() {
     obstacle_armed_ = true;
 #if USE_ULTRASONIC
     sonar_hold_ = false;
+    sonar_check_ = false;
+    approach_side_ = 0;
+    bend_guard_ms_ = 0;
     sonar_clear_ms_ = 0;
 #endif
 }
@@ -47,8 +50,8 @@ void Fsm::reset() {
 const char* Fsm::stateName() const {
 #if USE_ULTRASONIC
     if (sonar_hold_ && !finished()) return "SONAR_HOLD";
-    if (avo_.timedOut()) return avo_.phaseName();
     if (st_ == ST_AVOID) return avo_.phaseName();
+    if (st_ == ST_TRACK && sonar_check_) return track_limited_ ? "CHECK_SLOW" : "CHECK";
     if (st_ == ST_TRACK && track_limited_) return "SLOW";
 #endif
     switch (st_) {
@@ -58,6 +61,7 @@ const char* Fsm::stateName() const {
         case ST_TRACK:  return "TRACK";
         case ST_AVOID:  return "AVOID";
         case ST_LOST:   return "LOST";
+        case ST_WAIT_LINE: return "WAIT_LINE";
         case ST_FINISH: return avo_.timedOut() ? "AVOID_TIMEOUT" : "FINISH";
         case ST_START_TIMEOUT: return "START_TIMEOUT";
         default:        return "?";
@@ -126,8 +130,12 @@ Fsm::Cmd Fsm::updateStart(const LineInfo& line, float dt) {
 
     if (st_ == ST_START) {
         if (start_ms_ >= START_FIND_MS) {
+#if USE_ULTRASONIC
+            return recoverLine(line);
+#else
             st_ = ST_START_TIMEOUT;
             return {0, 0};
+#endif
         }
 
         if (stripeDetected(line, dtms, 1)) {
@@ -142,8 +150,12 @@ Fsm::Cmd Fsm::updateStart(const LineInfo& line, float dt) {
     lost_ms_ = line.lost ? lost_ms_ + dtms : 0.0f;
     const float timeout_ms = LINE_FOLLOW_PROFILE ? LINE_FOLLOW_START_RETRY_MS : START_CLEAR_TIMEOUT_MS;
     if (start_ms_ >= timeout_ms || (!LINE_FOLLOW_PROFILE && lost_ms_ >= START_GAP_MS)) {
+#if USE_ULTRASONIC
+        return recoverLine(line);
+#else
         st_ = ST_START_TIMEOUT;
         return {0, 0};
+#endif
     }
 
     const bool leaving_stripe = clear_ms_ < START_STRAIGHT_EXIT_MS;
@@ -190,7 +202,15 @@ Fsm::Cmd Fsm::trackLine(float pos_mm, float dt, float speed_scale) {
     if (!LINE_FOLLOW_PROFILE && race_center_ms_ < RACE_ACCEL_CENTER_MS && trk_.baseSpeed() > START_V_MAX) {
         speed_scale *= START_V_MAX / trk_.baseSpeed();
     }
-    return trk_.step(pos_mm, 0.0f, speed_scale, dt, true);
+    const Cmd cmd = trk_.step(pos_mm, 0.0f, speed_scale, dt, true);
+#if USE_ULTRASONIC
+    // 限制最终差速，覆盖边缘压线、短白缝和 D 项反向修正。背离障碍仍可转。
+    if (st_ == ST_TRACK && approach_side_ * (cmd.left - cmd.right) > 0) {
+        track_limited_ = true;
+        return trk_.straight(fminf(trk_.baseSpeed(), US_APPROACH_SPEED));
+    }
+#endif
+    return cmd;
 }
 
 bool Fsm::acceptTrackPosition(const LineInfo& line, float& pos_mm) {
@@ -215,15 +235,41 @@ bool Fsm::acceptTrackPosition(const LineInfo& line, float& pos_mm) {
 }
 
 #if USE_ULTRASONIC
-Fsm::Cmd Fsm::sonarDrive() const {
-    // 独立的通过基准；下调巡航速度时，两个轮子的目标同比缩小。
-    if (avo_.phase() == Avoider::PH_PASS || avo_.phase() == Avoider::PH_DIAGONAL) {
-        const int16_t pass = lroundf(fminf(trk_.baseSpeed(), US_PASS_SPEED) * MOTOR_MAX_PWM);
-        return {pass, pass};
+// 绕行或起步未完成时，退出定时动作，用原有的丢线搜索重新接管。
+// 扫描耗尽或疑似被拿起时，只等稳定窄线，不盲走，也不结束本趟。
+Fsm::Cmd Fsm::recoverLine(const LineInfo& line, bool wait) {
+    if (avo_.active()) last_pos_ = avo_.side() * GRAY_PITCH_MM;
+    avo_.cancel();
+    trk_.reset();
+    resetStripe();
+    finish_full_cnt_ = 0;
+    lost_ms_ = lost_search_ms_ = uncertain_ms_ = 0;
+    search_reversed_ = false;
+    pending_pos_frames_ = 0;
+    sonar_clear_ms_ = bend_guard_ms_ = avoid_cd_ms_ = 0;
+    obstacle_armed_ = true;
+    if (wait || line.all_black) {
+        st_ = ST_WAIT_LINE;
+        return {0, 0};
     }
-    const float scale = fminf(1.0f, trk_.baseSpeed() / US_MANEUVER_SPEED);
-    const bool turning = avo_.phase() == Avoider::PH_OUT || avo_.phase() == Avoider::PH_ALIGN;
-    const float base = turning ? US_OUTER_PWM / 2 : US_MANEUVER_SPEED * MOTOR_MAX_PWM;
+    st_ = ST_LOST;
+    if (line.narrow) {
+        pending_pos_ = line.pos_mm;
+        pending_pos_frames_ = 1;
+    }
+    return searchLostLine(last_pos_);
+}
+
+Fsm::Cmd Fsm::sonarDrive() const {
+    if (avo_.braking()) return {0, 0};
+    if (avo_.phase() == Avoider::PH_DIAGONAL || avo_.phase() == Avoider::PH_PASS) {
+        const int pwm = avo_.phase() == Avoider::PH_DIAGONAL ? US_DIAGONAL_PWM : US_PASS_PWM;
+        const int16_t target = lroundf(pwm * fminf(1.0f, trk_.baseSpeed() / V_BASE_DEFAULT));
+        return {target, target};
+    }
+    const float speed = avo_.primarySeek() ? US_SEEK_SPEED : US_MANEUVER_SPEED;
+    const float scale = fminf(1.0f, trk_.baseSpeed() / speed);
+    const float base = avo_.phase() == Avoider::PH_SEEK ? speed * MOTOR_MAX_PWM : 0.0f;
     const int diff = avo_.steer();
     return {int16_t(lroundf((base + diff) * scale)), int16_t(lroundf((base - diff) * scale))};
 }
@@ -256,39 +302,107 @@ Fsm::Cmd Fsm::searchSteer(float dir, float v) {
 }
 
 Fsm::Cmd Fsm::searchLostLine(float dir) {
+#if USE_ULTRASONIC
+    // 黑线在近障一侧消失时，不能改由找线动作继续往障碍方向拐。
+    if (approach_side_) return searchSteer(-approach_side_, 0.0f);
+#endif
     // 从进入 LOST 起计时。外缘先以 ±370‰ 原地扫，随后 +380/-360‰ 微进。
     const bool pivot = LINE_FOLLOW_PROFILE && fabsf(last_pos_) >= LINE_FOLLOW_LOST_EDGE_MM &&
                        lost_search_ms_ < LINE_FOLLOW_LOST_PIVOT_MS;
     return searchSteer(dir, pivot ? 0.0f : V_SEARCH);
 }
 
+#if USE_ULTRASONIC
+Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool range_ready,
+                     float priorL, float priorR, uint32_t nearest_age_us) {
+#else
 Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool range_ready) {
+#endif
     float dtms = dt * 1000.0f;
     track_limited_ = false;
 
 #if USE_ULTRASONIC
     const float trigger = avo_.params.dist;
+    const float guard = fmaxf(US_GUARD_MM, trigger);
+    // 巡线时，刚测到近障后同一只探头的一次无回波不能立即解除保护。
+    // prior 来自该模块上一次完整测量，不会被 5 ms 控制循环反复刷新。
+    const bool following = st_ == ST_TRACK || st_ == ST_LOST;
+    const bool missed_left = following && dL == IR_NO_TARGET && priorL <= US_URGENT_MM;
+    const bool missed_right = following && dR == IR_NO_TARGET && priorR <= US_URGENT_MM;
+    // 旧回波只能限制转向或维持制动，不能冒充新测量启动绕行。
+    const bool missed_close = (missed_left && priorL <= guard) || (missed_right && priorR <= guard);
     const float nearest = fminf(dL, dR);
-    const bool near_obstacle = nearest < trigger;
+    const bool near_obstacle = nearest <= trigger;
+    const float previous = dL < dR ? priorL : priorR;
+    const bool both_near = dL <= guard && dR <= guard;
+    // 起步刚离开横带或扫线时遇到单侧障碍，先确认主线，再按当前距离决定是否起绕。
+    if ((st_ == ST_LOST || st_ == ST_START_CLEAR) && line.narrow && nearest <= guard)
+        return recoverLine(line, true);
+    if (st_ == ST_WAIT_LINE) {
+        sonar_hold_ = !range_ready || both_near;
+        if (sonar_hold_ || !line.narrow) {
+            pending_pos_frames_ = 0;
+            return {0, 0};
+        }
+        if (pending_pos_frames_ && fabsf(line.pos_mm - pending_pos_) > GRAY_PITCH_MM)
+            pending_pos_frames_ = 0;
+        pending_pos_ = line.pos_mm;
+        if (++pending_pos_frames_ < AVOID_RECOVER_CONFIRM_FRAMES) return {0, 0};
+        pending_pos_frames_ = 0;
+        last_pos_ = line.pos_mm;
+        finish_sweep_after_ms_ = run_ms_ + LINE_FOLLOW_FINISH_COOLDOWN_MS;
+        st_ = ST_TRACK; // 本拍继续判断超声，避免先向障碍发出一拍前进指令。
+    }
     if (st_ == ST_TRACK) {
         avoid_cd_ms_ = fmaxf(0.0f, avoid_cd_ms_ - dtms);
         // 等两个模块各自至少有一次更新机会，避免把一帧空回波当作障碍已离开。
         if (!obstacle_armed_) {
             sonar_clear_ms_ = range_ready && nearest > avo_.params.warningMm() ? sonar_clear_ms_ + dtms : 0;
-            if (sonar_clear_ms_ >= US_STALE_US / 1000.0f) obstacle_armed_ = true;
+            // 冷却后，持续的同侧近障也能重新起绕，无需先把障碍搬走。
+            const bool repeated = range_ready && avoid_cd_ms_ <= 0 && line.narrow &&
+                                  nearest <= guard && (nearest > trigger || previous <= trigger);
+            if (sonar_clear_ms_ >= US_STALE_US / 1000.0f || repeated) obstacle_armed_ = true;
         }
     }
-    const bool can_turn = st_ == ST_TRACK && obstacle_armed_ && avoid_cd_ms_ <= 0 && !line.lost;
-    const bool turning_out = avo_.phase() == Avoider::PH_OUT || avo_.phase() == Avoider::PH_DIAGONAL ||
-                             avo_.phase() == Avoider::PH_ALIGN;
-    // 转出时允许原侧暂时仍有回波。通过和找线阶段，任一侧再出现近障均需停车。
-    const bool path_blocked = st_ == ST_AVOID && near_obstacle &&
-                              (!turning_out || (avo_.side() > 0 ? dL : dR) < trigger);
+    // 使用大于 20 cm 的自调档时，远处回波需同侧持续接近。
+    const bool tracking = st_ == ST_TRACK && obstacle_armed_ && avoid_cd_ms_ <= 0;
+    // 近障与灰度短暂全白同时出现也要锁定方向，避免下一帧空回波恢复急弯。
+    const bool can_turn = tracking && !line.all_black;
+    const bool bend = !line.narrow || fabsf(line.pos_mm) >= US_EDGE_MM;
+    // 灰度可能在下一次同侧回波前已回中，不让刚被弯道过滤的旧回波重新触发。
+    if (tracking && near_obstacle && bend) bend_guard_ms_ = 2 * US_SLOT_US / 1000.0f;
+    else bend_guard_ms_ = fmaxf(0.0f, bend_guard_ms_ - dtms);
+    const bool approaching = previous <= avo_.params.warningMm() &&
+        previous - nearest >= (bend_guard_ms_ > 0 ? US_BEND_APPROACH_MM : US_APPROACH_MM);
+    const bool confirmed = near_obstacle && (nearest <= US_URGENT_MM || approaching);
+    // 短距离档提前收速，调回长距离档时沿用原来的接近确认。
+    const float slow_range = trigger <= US_URGENT_MM ? avo_.params.warningMm() : trigger;
+    sonar_check_ = tracking && nearest < slow_range && !confirmed;
+    const int8_t old_side = approach_side_;
+    const float caution_l = missed_left ? priorL : dL;
+    const float caution_r = missed_right ? priorR : dR;
+    approach_side_ = (st_ == ST_TRACK || st_ == ST_LOST) && !confirmed &&
+                     fminf(caution_l, caution_r) <= US_URGENT_MM
+                   ? (caution_l < caution_r ? -1 : 1) : 0;
+    // 停车和原地让位只要求目标侧通畅。斜行、回正、通过、回线均检查两侧。
+    const bool path_blocked = st_ == ST_AVOID && nearest <= guard &&
+                              (!avo_.turningOut() || (avo_.side() > 0 ? dL : dR) <= guard);
+    // 第一次有效回波就已贴近车头，先制动等同侧下一帧，确认仍有转出空间。
+    const bool sudden = tracking && nearest <= 105.0f &&
+                        previous > avo_.params.warningMm();
     // 两侧都近时，即使距离差大，也不能假设较远侧能容下车身。
-    sonar_hold_ = !range_ready || nearest < US_STOP_MM || (dL < trigger && dR < trigger) ||
-                  path_blocked || (near_obstacle && st_ != ST_AVOID && !can_turn);
+    const bool was_held = sonar_hold_ || avo_.waitingClear();
+    const bool pivot_start = can_turn && near_obstacle;
+    const bool pivot_out = st_ == ST_AVOID && avo_.turningOut() && !line.all_black;
+    const bool too_close = nearest < US_STOP_MM && !pivot_start && !pivot_out;
+    sonar_hold_ = !range_ready || too_close || both_near || missed_close ||
+                  sudden || path_blocked || (nearest <= guard && st_ != ST_AVOID && !can_turn);
+    // 取车时回波可能先消失。不能凭这一帧重启外轮，落回主线后再恢复。
+    if (was_held && st_ != ST_ARM && !finished() && line.all_black)
+        return recoverLine(line, true);
     if (sonar_hold_) {
         if (st_ == ST_ARM) start_ms_ = 0;
+        pending_pos_frames_ = 0;
         finish_full_cnt_ = 0;
         resetStripe();
         avo_.resetRecoveryConfirmation();
@@ -371,9 +485,9 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
         }
 
 #if USE_ULTRASONIC
-        // 先判断终点，再响应近障。线位跳变或宽黑区的确认不能掩盖近障。
-        if (near_obstacle) {
-            avo_.trigger(dL < dR ? -1 : 1, line);
+        // 先判断终点，再响应已经确认的近障。
+        if (confirmed) {
+            avo_.trigger(dL < dR ? -1 : 1);
             trk_.reset();
             resetStripe();
             finish_full_cnt_ = 0;
@@ -382,6 +496,12 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
             obstacle_armed_ = false;
             st_ = ST_AVOID;
             return sonarDrive();
+        }
+        if (approach_side_ && old_side != approach_side_) {
+            // 电机有斜率限制。先发一拍零，清掉上个弯残留的反向轮速。
+            trk_.reset();
+            track_limited_ = true;
+            return {0, 0};
         }
 #endif
         float track_pos = line.pos_mm;
@@ -392,11 +512,23 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
                 uncertain_ms_ += dtms;
                 if (lineIsSlightlyWide(line, last_pos_, GRAY_PITCH_MM)) {
                     track_limited_ = true;
-                    if (uncertain_ms_ >= LINE_FOLLOW_WIDE_GRACE_MS) return {0, 0};
+                    if (uncertain_ms_ >= LINE_FOLLOW_WIDE_GRACE_MS) {
+#if USE_ULTRASONIC
+                        return recoverLine(line);
+#else
+                        return {0, 0};
+#endif
+                    }
                     return trackLine(last_pos_, dt, LINE_FOLLOW_WIDE_SPEED_SCALE);
                 }
                 track_limited_ = uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_SLOW_MS;
-                if (uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_STOP_MS) return {0, 0};
+                if (uncertain_ms_ >= LINE_FOLLOW_UNCERTAIN_STOP_MS) {
+#if USE_ULTRASONIC
+                    return recoverLine(line);
+#else
+                    return {0, 0};
+#endif
+                }
                 const float scale = track_limited_ ? 0.75f : 1.0f;
                 return trackLine(last_pos_, dt, scale);
             }
@@ -450,9 +582,19 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
         }
 
 #elif USE_ULTRASONIC
-        if (nearest < avo_.params.warningMm() && trk_.baseSpeed() > V_AVOID) {
+        // 直线提前降速，保留 C2 急弯转向能力。
+        const float approach_speed = trigger <= US_URGENT_MM ? US_APPROACH_SPEED : V_AVOID;
+        // 同侧两帧间隔 200 ms。快速接近时短刹，剩余时间低速跟线，防止跳过 8–12 cm。
+        // 按回波实际时间计，不能让每个 5 ms 控制周期都重启短刹。
+        if (sonar_check_ && !bend && trigger < US_GUARD_MM && nearest <= 165.0f &&
+            (previous - nearest >= 20.0f || nearest < 130.0f) &&
+            nearest_age_us < (nearest <= 140.0f ? 130000U : 80000U)) {
             track_limited_ = true;
-            return trackLine(track_pos, dt, V_AVOID / trk_.baseSpeed());
+            return {0, 0};
+        }
+        if (sonar_check_ && !bend && trk_.baseSpeed() > approach_speed) {
+            track_limited_ = true;
+            return trackLine(track_pos, dt, approach_speed / trk_.baseSpeed());
         }
 #endif
         return trackLine(track_pos, dt);
@@ -461,14 +603,20 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
     /* ---------------- 避障中 ---------------- */
     case ST_AVOID: {
         run_ms_ += dtms;
+#if USE_ULTRASONIC
+        avo_.update(line, dt, nearest > guard);
+#else
         avo_.update(line, dt);
-#if !USE_ULTRASONIC
         if (!line.lost && !avo_.searchingForLine()) last_pos_ = line.pos_mm;
 #endif
 
         if (avo_.timedOut()) {
+#if USE_ULTRASONIC
+            return recoverLine(line);
+#else
             st_ = ST_FINISH;
             return {0, 0};
+#endif
         }
 
         if (!avo_.active()) {
@@ -508,6 +656,9 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
     case ST_LOST: {
         run_ms_ += dtms;
         lost_search_ms_ += dtms;
+#if USE_ULTRASONIC
+        if (approach_side_ && old_side != approach_side_) return {0, 0};
+#endif
 
         const float track_pos = line.pos_mm;
         bool recovered = !line.lost;
@@ -540,8 +691,12 @@ Fsm::Cmd Fsm::update(const LineInfo& line, float dL, float dR, float dt, bool ra
         const float giveup_ms = LINE_FOLLOW_PROFILE ? LINE_FOLLOW_LOST_GIVEUP_MS : LOST_GIVEUP_MS;
         const bool starting = LINE_FOLLOW_PROFILE && run_ms_ < LINE_FOLLOW_START_RETRY_MS;
         if (!starting && lost_search_ms_ > giveup_ms) {
+#if USE_ULTRASONIC
+            return recoverLine(line, true);
+#else
             st_ = ST_FINISH;              /* 放弃，停车，别出界 */
             return { 0, 0 };
+#endif
         }
 
         if (!LINE_FOLLOW_PROFILE && last_pos_ != 0.0f &&

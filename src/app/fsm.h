@@ -16,14 +16,21 @@
 class Fsm {
 public:
     enum State : uint8_t {
-        ST_ARM = 0, ST_START, ST_START_CLEAR, ST_TRACK, ST_AVOID, ST_LOST, ST_FINISH, ST_START_TIMEOUT
+        ST_ARM = 0, ST_START, ST_START_CLEAR, ST_TRACK, ST_AVOID, ST_LOST, ST_FINISH, ST_START_TIMEOUT,
+        ST_WAIT_LINE
     };
 
     using Cmd = Tracker::Cmd;   /* 与 Tracker 共用，避免两套结构体互相转换 */
 
     void  begin();
     void  reset();
-    Cmd   update(const LineInfo& line, float dL, float dR, float dt, bool range_ready = true);
+#if USE_ULTRASONIC
+    Cmd update(const LineInfo& line, float dL, float dR, float dt, bool range_ready = true,
+               float priorL = IR_NO_TARGET, float priorR = IR_NO_TARGET,
+               uint32_t nearest_age_us = US_STALE_US);
+#else
+    Cmd update(const LineInfo& line, float dL, float dR, float dt, bool range_ready = true);
+#endif
 
     State state() const { return st_; }
     const char* stateName() const;
@@ -47,7 +54,11 @@ private:
     bool acceptTrackPosition(const LineInfo& line, float& pos_mm);
 #if USE_ULTRASONIC
     Cmd sonarDrive() const;
+    Cmd recoverLine(const LineInfo& line, bool wait = false);
     bool sonar_hold_ = false;
+    bool sonar_check_ = false;
+    int8_t approach_side_ = 0; // -1 左侧、+1 右侧。接近时禁止向这一侧加转向量。
+    float bend_guard_ms_ = 0;
     float sonar_clear_ms_ = 0;
 #else
     Cmd avoidanceSteer(const LineInfo& line, float dt);

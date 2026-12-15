@@ -9,6 +9,10 @@ public:
     void  begin();
     void  poll();
     float readMm(uint8_t which);
+#if USE_ULTRASONIC
+    float previousMm(uint8_t which) const { return previous_[which]; }
+    uint32_t sampleAgeUs(uint8_t which) const { return micros() - sampled_us_[which]; }
+#endif
     bool ready() const {
 #if USE_ULTRASONIC
         const uint32_t now = micros();
@@ -33,6 +37,7 @@ private:
     uint32_t started_us_ = 0;
     bool started_ = false;
     float distance_[2] = {IR_NO_TARGET, IR_NO_TARGET};
+    float previous_[2] = {IR_NO_TARGET, IR_NO_TARGET};
     uint32_t sampled_us_[2] = {0, 0};
     bool completed_[2] = {false, false};  // 正常无回波也算完成；未采样、卡高和过期不能放行。
 #else

@@ -34,8 +34,11 @@ public:
         const uint32_t ms = uint32_t(fsm.runMs());
         if (data_.count) {
             const auto& last = data_.events[(data_.count - 1) % capacity];
+            // 原地转向只有 180 ms，另取一帧核对电机斜率爬升后的实际方向。
+            const auto phase = fsm.avoider().phase();
+            const uint32_t period = phase == Avoider::PH_PIVOT || phase == Avoider::PH_ALIGN ? 150 : 250;
             if (!strcmp(last.state, name) &&
-                (fsm.state() != Fsm::ST_AVOID || ms - last.ms < 250)) return;
+                (fsm.state() != Fsm::ST_AVOID || ms - last.ms < period)) return;
         }
         auto& e = data_.events[data_.count++ % capacity];
         e.ms = ms;

@@ -39,7 +39,7 @@
 #define IR_KIND_DIGITAL 1
 #define IR_KIND IR_KIND_DIGITAL
 #define IR_DIGITAL_ACTIVE_LOW 1
-#define RANGE_TRIGGER_MM (USE_ULTRASONIC ? 300.0f : 260.0f)
+#define RANGE_TRIGGER_MM (USE_ULTRASONIC ? 180.0f : 260.0f)
 #define RANGE_CLEAR_MM (USE_ULTRASONIC ? 300.0f : 420.0f)
 #define RANGE_CONFIRM_CNT (USE_ULTRASONIC ? 1 : IR_CONFIRM_CNT)
 #define IR_NO_TARGET 9999.0f
@@ -141,27 +141,38 @@ constexpr float ESTIMATED_MAX_MMPS =
 #if USE_ULTRASONIC
 // 双超声试车初值，时间单位 ms，差速为单侧 PWM 千分比。尚待地面标定。
 struct AvoidParams {
-    uint16_t dist = 300;
-    uint16_t t1 = 600;
-    uint16_t t2 = 600;
-    uint16_t t3 = 2200;
-    uint16_t search = 35;
-    uint16_t gap = 140;  // 转出后斜向前行的时间上限，ms
+    uint16_t dist = RANGE_TRIGGER_MM;
+    uint16_t t1 = 180;   // 停稳后向空旷侧原地转向
+    uint16_t t2 = 180;   // 斜行后反向原地转回
+    uint16_t t3 = 1800;  // 起绕提前 60 mm，推迟回线以留出车尾间隙
+    uint16_t search = 60; // 首段回转单侧差速
+    uint16_t gap = 500;  // 转出后斜向前行，ms
 
     bool valid() const {
-        return dist >= 150 && dist <= 350 && t1 >= 100 && t1 <= 900 &&
-               t2 >= 100 && t2 <= 900 && t3 >= 300 && t3 <= 3200 &&
-               search >= 25 && search <= 150 && gap <= 300;
+        return dist >= 120 && dist <= 350 && t1 >= 100 && t1 <= 280 &&
+               t2 >= 100 && t2 <= 280 && t3 >= 300 && t3 <= 3200 &&
+               search >= 25 && search <= 150 && gap >= 300 && gap <= 850;
     }
-    float warningMm() const { return dist + 80.0f; }
+    // 每侧 200 ms 一帧，短触发距离也要留出一次减速采样。
+    float warningMm() const { return dist < 190 ? 240.0f : dist + 50.0f; }
 };
+constexpr float US_URGENT_MM = 200.0f; // 仅在 dist 内生效，短距离档不再等待下一次回波
+constexpr float US_APPROACH_SPEED = 0.15f;
+constexpr float US_APPROACH_MM = 10.0f;
+constexpr float US_BEND_APPROACH_MM = 25.0f;
 constexpr float US_STOP_MM = 80.0f;
-constexpr float US_MANEUVER_SPEED = 0.28f; // 扫线基准，不限制正常循迹速度
-constexpr float US_PASS_SPEED = 0.33f;
-constexpr int US_OUTER_PWM = 380; // 转出和回正时内轮目标为零，降低向前顶的速度。
+constexpr float US_BRAKE_MS = 160.0f;
+constexpr int US_PIVOT_PWM = 490;
+constexpr float US_CHANGE_MS = 30.0f; // 方向切换前先发零，消除上一段留下的轮速指令
+constexpr float US_CLEAR_MS = (2 * US_SLOT_US + US_ECHO_TIMEOUT_US) / 1000.0f;
+constexpr float US_GUARD_MM = 150.0f; // 起步、双侧受阻、绕行中的保护距离不随单侧触发距离缩短。
+constexpr float US_MANEUVER_SPEED = 0.28f; // 见线减速及补扫基准
+constexpr int US_DIAGONAL_PWM = 450;
+constexpr int US_PASS_PWM = 380; // 回正后加速清出车尾，斜行阶段仍按原速度。
+constexpr float US_SEEK_SPEED = 0.32f;
 constexpr float US_EDGE_MM = 2.0f * GRAY_PITCH_MM;
-constexpr float US_DEPART_MS = 20.0f;
-constexpr float US_SEEK_MS = 1100.0f;
+constexpr float US_SEEK_TURN_MS = 500.0f;
+constexpr float US_SEEK_MS = 1700.0f;
 constexpr float US_RETRY_MS = 650.0f;
 constexpr float US_SETTLE_MS = 180.0f;
 constexpr float US_RECOVER_LIMIT_MS = 2600.0f;

@@ -155,23 +155,34 @@ static bool storeAvoidParams(bool write) {
     AvoidParams saved;
     bool ok;
     if (write) {
-        ok = nvs.putBytes("params2", &p, sizeof(p)) == sizeof(p);
+        ok = nvs.putBytes("params4", &p, sizeof(p)) == sizeof(p);
     } else {
-        if (nvs.getBytesLength("params2") == sizeof(saved)) {
-            ok = nvs.getBytes("params2", &saved, sizeof(saved)) == sizeof(saved);
+        const bool current = nvs.getBytesLength("params4") == sizeof(saved);
+        if (current) {
+            ok = nvs.getBytes("params4", &saved, sizeof(saved)) == sizeof(saved);
+        } else if (nvs.getBytesLength("params3") == sizeof(saved)) {
+            ok = nvs.getBytes("params3", &saved, sizeof(saved)) == sizeof(saved);
+        } else if (nvs.getBytesLength("params2") == sizeof(saved)) {
+            // 旧版使用单轮转弯，旧时长不能直接用于双轮反向原地转向。
+            AvoidParams old;
+            ok = nvs.getBytes("params2", &old, sizeof(old)) == sizeof(old);
+            saved.dist = old.dist;
+            saved.search = old.search;
         } else {
-            // 升级前保存的五个 uint16_t 仍可读，新增的 gap 使用当前默认值。
+            // 首版也只沿用探测距离和回线差速。
             uint16_t old[5]{};
             ok = nvs.getBytes("params1", old, sizeof(old)) == sizeof(old);
             if (ok) {
                 saved.dist = old[0];
-                saved.t1 = old[1];
-                saved.t2 = old[2];
-                saved.t3 = old[3];
                 saved.search = old[4];
             }
         }
         ok = ok && saved.valid();
+        // 旧的 12 cm 触发会错过侧边模型。只在加载旧档时升级，不改写原档。
+        if (ok && !current && saved.dist < AvoidParams{}.dist) {
+            saved.dist = AvoidParams{}.dist;
+            if (saved.t3 < AvoidParams{}.t3) saved.t3 = AvoidParams{}.t3;
+        }
         if (ok) p = saved;
     }
     nvs.end();
@@ -202,7 +213,7 @@ static bool tuneAvoid(const char* name, float value) {
     const bool integer = value >= 0 && value <= 3200 && value == floorf(value);
     if (integer) *field = uint16_t(value);
     if (!integer || !next.valid()) {
-        Serial.println("# integers: dist 150..350, t1/t2 100..900, gap 0..300, t3 300..3200, search 25..150");
+        Serial.println("# integers: dist 120..350, t1/t2 100..280, gap 300..850, t3 300..3200, search 25..150");
         return true;
     }
     g_fsm.avoider().params = next;
@@ -559,7 +570,13 @@ void loop() {
 #if LINE_FOLLOW_PROFILE
         const auto before = g_fsm.state();
 #endif
+#if USE_ULTRASONIC
+        const Fsm::Cmd cmd = g_fsm.update(line, dL, dR, dt, g_range.ready(),
+                                          g_range.previousMm(0), g_range.previousMm(1),
+                                          g_range.sampleAgeUs(dL < dR ? 0 : 1));
+#else
         const Fsm::Cmd cmd = g_fsm.update(line, dL, dR, dt, g_range.ready());
+#endif
         int16_t l = cmd.left;
         int16_t r = cmd.right;
 

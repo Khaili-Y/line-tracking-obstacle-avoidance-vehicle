@@ -4,31 +4,35 @@
 #include "algo/line_pos.h"
 
 #if USE_ULTRASONIC
-// 超声版锁定避障方向，用灰度检查转出效果并提前捕获回到视场内的主线。
+// 先制动，再用两段等向相反的原地转向完成让位。通过障碍后才允许灰度接管。
 class Avoider {
 public:
-    enum Phase : uint8_t { PH_NONE, PH_OUT, PH_DIAGONAL, PH_ALIGN, PH_PASS, PH_SEEK, PH_TIMEOUT, PH_NO_SHIFT };
+    enum Phase : uint8_t { PH_NONE, PH_BRAKE, PH_PIVOT, PH_CLEAR, PH_DIAGONAL,
+                           PH_ALIGN, PH_PASS, PH_SEEK, PH_TIMEOUT };
     AvoidParams params;
-    void trigger(int8_t obstacle_side, const LineInfo& line);
+    void trigger(int8_t obstacle_side);
     void cancel();
-    void update(const LineInfo& line, float dt);
+    void update(const LineInfo& line, float dt, bool front_clear);
     void resetRecoveryConfirmation();
     Phase phase() const { return phase_; }
+    bool turningOut() const { return phase_ == PH_BRAKE || phase_ == PH_PIVOT || waitingClear(); }
+    bool waitingClear() const { return phase_ == PH_CLEAR; }
+    bool braking() const {
+        return phase_ == PH_BRAKE || waitingClear() ||
+               ((phase_ == PH_ALIGN || phase_ == PH_PASS) && elapsed_ms_ < US_CHANGE_MS);
+    }
     const char* phaseName() const;
-    bool timedOut() const { return phase_ == PH_TIMEOUT || phase_ == PH_NO_SHIFT; }
+    bool timedOut() const { return phase_ == PH_TIMEOUT; }
     bool active() const { return phase_ != PH_NONE; }
+    bool primarySeek() const { return phase_ == PH_SEEK && !candidate_ && !retry_; }
     int side() const { return side_; }
-    int steer() const;  // 正值为右转，负值为左转。
+    int steer() const;
 private:
     Phase phase_ = PH_NONE;
     int side_ = 0;
     float elapsed_ms_ = 0;
     float seek_ms_ = 0;
     float last_mm_ = 0;
-    float white_ms_ = 0;
-    bool saw_edge_ = false;
-    bool started_centered_ = false;
-    float turn_scale_ = 1, pass_scale_ = 1;
     uint8_t frames_ = 0;
     bool candidate_ = false;
     bool retry_ = false;

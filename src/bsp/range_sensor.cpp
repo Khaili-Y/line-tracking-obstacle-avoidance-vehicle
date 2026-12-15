@@ -49,6 +49,9 @@ void RangeSensor::poll() {
     if (complete) {
         detachInterrupt(echo_pins[captured_side]);
         const float mm = pulse * mm_per_echo_us;
+        // 仅在同一探头完成新测量时移位，5 ms 控制循环重复读取不算新回波。
+        previous_[captured_side] = completed_[captured_side] &&
+            now - sampled_us_[captured_side] < US_STALE_US ? distance_[captured_side] : IR_NO_TARGET;
         distance_[captured_side] = pulse > 0 && mm <= 4500.0f ? fmaxf(mm, 20.0f) : IR_NO_TARGET;
         sampled_us_[captured_side] = now;
         completed_[captured_side] = true;
