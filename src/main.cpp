@@ -93,7 +93,7 @@ static void startRun() {
     g_fsm.reset();
     applyParams();
     g_paused = false;
-    if (LINE_FOLLOW_PROFILE) {
+    if (LINE_FOLLOW_PROFILE && !BOOT_RACE_START) {
         Serial.printf("# waiting for 2 s with at least %d black sensors\n", LINE_FOLLOW_START_BLACK_N);
     } else {
         Serial.println("# start: 2 s delay");
@@ -151,15 +151,17 @@ static void printAvoidParams() {
 static bool storeAvoidParams(bool write) {
     Preferences nvs;
     if (!nvs.begin("silk-avoid", !write)) return false;
+    // 分开保存，避免旧版的 300 mm 设置覆盖前进找线版，换回旧版时也不影响原参数。
+    const char* key = LINE_FORWARD ? "forward2" : "params2";
     auto& p = g_fsm.avoider().params;
     AvoidParams saved;
-    bool ok;
+    bool ok = false;
     if (write) {
-        ok = nvs.putBytes("params2", &p, sizeof(p)) == sizeof(p);
+        ok = nvs.putBytes(key, &p, sizeof(p)) == sizeof(p);
     } else {
-        if (nvs.getBytesLength("params2") == sizeof(saved)) {
-            ok = nvs.getBytes("params2", &saved, sizeof(saved)) == sizeof(saved);
-        } else {
+        if (nvs.getBytesLength(key) == sizeof(saved)) {
+            ok = nvs.getBytes(key, &saved, sizeof(saved)) == sizeof(saved);
+        } else if (!LINE_FORWARD) {
             // 升级前保存的五个 uint16_t 仍可读，新增的 gap 使用当前默认值。
             uint16_t old[5]{};
             ok = nvs.getBytes("params1", old, sizeof(old)) == sizeof(old);
@@ -255,6 +257,11 @@ static void execCmd(const char* s) {
     } else if (!strcmp(s, "avoidlog")) {
         if (g_paused || g_fsm.finished() || g_fsm.state() == Fsm::ST_ARM) g_avoid_log.print();
         else Serial.println("# stop before reading avoidlog");
+#if LINE_FORWARD
+    } else if (!strcmp(s, "nearlog")) {
+        if (g_paused || g_fsm.finished() || g_fsm.state() == Fsm::ST_ARM) g_avoid_log.print(true);
+        else Serial.println("# stop before reading nearlog");
+#endif
     } else if (!strcmp(s, "saveavoid")) {
         if (!avoidTuningAllowed()) return;
         Serial.println(storeAvoidParams(true) ? "# avoidance saved" : "# avoidance save failed");
@@ -410,7 +417,7 @@ static void handleSerial() {
     }
 }
 
-// 两个循迹环境自动起步，BOOT 只用于停车。
+// 比赛档只响应消抖后的按下沿。倒计时中按下取消，行驶中按下停车。
 static void handleButton() {
     static bool observed = false;
     static bool pressed = false;
@@ -431,7 +438,7 @@ static void handleButton() {
         return;
     }
 #endif
-    if (LINE_FOLLOW_PROFILE || g_test_channel < 4) stopRun();
+    if ((LINE_FOLLOW_PROFILE && !BOOT_RACE_START) || g_test_channel < 4) stopRun();
     else if (g_paused || g_fsm.finished()) startRun();
     else stopRun();
 }
@@ -477,10 +484,16 @@ void setup() {
     printAvoidParams();
 #endif
     applyParams();
-    g_paused = !LINE_FOLLOW_PROFILE || !g_gray.calibrated();
+    g_paused = BOOT_RACE_START || !LINE_FOLLOW_PROFILE || !g_gray.calibrated();
 
     Serial.println("# silk-car: start / stop / get; optional calw / calb / save");
-    if (LINE_FOLLOW_PROFILE) {
+#if LINE_FORWARD && USE_ULTRASONIC
+    Serial.println("# line_forward_sonar: PD, line priority, BOOT start in 2 s (no stripe); BOOT again or stop to brake");
+    Serial.println("# rolling start 34% on white or stripe; timed detour; nearlog: last saved obstacle run");
+#elif LINE_FORWARD
+    Serial.println("# line_forward: PD, continuous forward search; BOOT or stop to brake");
+#endif
+    if (LINE_FOLLOW_PROFILE && !BOOT_RACE_START) {
         Serial.printf("# %s: at least %d sensors on black for 2 s to auto-start; finish stripe or BOOT stops\n",
                       USE_ULTRASONIC ? "ultrasonic (clear path required)" : "line follow only",
                       LINE_FOLLOW_START_BLACK_N);
@@ -577,7 +590,7 @@ void loop() {
         g_run_log.sample(before, g_fsm, line, g_motor, g_v);
 #elif USE_ULTRASONIC
         g_avoid_log.sample(g_fsm, g_motor, line.black_mask, dL, dR);
-        if (before == Fsm::ST_TRACK && state == Fsm::ST_AVOID) g_avoid_log.triggered();
+        if (before != Fsm::ST_AVOID && state == Fsm::ST_AVOID) g_avoid_log.triggered();
         if (g_fsm.finished()) g_avoid_log.save();
 #endif
     }

@@ -9,15 +9,30 @@ class Avoider {
 public:
     enum Phase : uint8_t { PH_NONE, PH_OUT, PH_DIAGONAL, PH_ALIGN, PH_PASS, PH_SEEK, PH_TIMEOUT, PH_NO_SHIFT };
     AvoidParams params;
-    void trigger(int8_t obstacle_side, const LineInfo& line);
+    void trigger(int8_t obstacle_side, const LineInfo& line, bool returning_bend = false,
+                 bool close_entry = false);
     void cancel();
-    void update(const LineInfo& line, float dt);
+    void update(const LineInfo& line, float dt, bool sonar_clear = false);
     void resetRecoveryConfirmation();
     Phase phase() const { return phase_; }
     const char* phaseName() const;
     bool timedOut() const { return phase_ == PH_TIMEOUT || phase_ == PH_NO_SHIFT; }
     bool active() const { return phase_ != PH_NONE; }
     int side() const { return side_; }
+#if LINE_FORWARD
+    bool initialTurn() const { return phase_ == PH_OUT && elapsed_ms_ < 200; }
+    bool bendDiagonal() const { return phase_ == PH_DIAGONAL && returning_bend_; }
+    bool bendPass() const { return phase_ == PH_PASS && returning_bend_; }
+    bool waitingForClearance() const {
+        return bendPass() && elapsed_ms_ < 700.0f &&
+               clear_path_ms_ < US_STALE_US / 1000.0f;
+    }
+    // 首读已贴近或黑线在让位侧，先减小前冲，防止车头擦到内角。
+    bool tightDeparture() const {
+        return phase_ == PH_OUT && elapsed_ms_ < 350 &&
+               (close_entry_ || entry_position_mm_ <= -GRAY_PITCH_MM);
+    }
+#endif
     int steer() const;  // 正值为右转，负值为左转。
 private:
     Phase phase_ = PH_NONE;
@@ -28,6 +43,18 @@ private:
     float white_ms_ = 0;
     bool saw_edge_ = false;
     bool started_centered_ = false;
+    bool started_off_line_ = false;
+    float clear_exit_ms_ = 0;
+#if LINE_FORWARD
+    float entry_position_mm_ = 0;
+    bool returning_bend_ = false;
+    bool bend_timed_ = false;
+    bool close_entry_ = false;
+    float clear_path_ms_ = 0;
+    float extra_pass_ms_ = 0;
+    uint8_t centered_frames_ = 0;
+    float previous_center_mm_ = 0;
+#endif
     float turn_scale_ = 1, pass_scale_ = 1;
     uint8_t frames_ = 0;
     bool candidate_ = false;

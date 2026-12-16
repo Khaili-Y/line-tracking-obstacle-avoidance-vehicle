@@ -37,7 +37,16 @@ public:
     bool  finished()   const { return st_ == ST_FINISH || st_ == ST_START_TIMEOUT; }
     float runMs()      const { return run_ms_; }
     float lastTrackPosition() const { return last_pos_; } // 日志只读，保留 FSM 确认过的线位
+    int8_t initialSearchDir() const {
+#if LINE_FORWARD
+        if (last_pos_ == 0.0f) return center_dir_;
+#endif
+        return last_pos_ >= 0.0f ? 1 : -1;
+    }
     bool  trackLimited() const { return track_limited_; } // 本拍因线位不可信而减速或暂停
+#if USE_ULTRASONIC && LINE_FORWARD
+    bool  prefersLine() const { return line_priority_; }
+#endif
 
 private:
     bool stripeDetected(const LineInfo& line, float dtms, uint8_t entry_active);
@@ -46,14 +55,21 @@ private:
     Cmd trackLine(float pos_mm, float dt, float speed_scale = 1.0f);
     bool acceptTrackPosition(const LineInfo& line, float& pos_mm);
 #if USE_ULTRASONIC
+    Cmd startSonarAvoidance(const LineInfo& line, float dL, float dR);
     Cmd sonarDrive() const;
     bool sonar_hold_ = false;
     float sonar_clear_ms_ = 0;
+#if LINE_FORWARD
+    void preferLine();
+    bool line_priority_ = false;
+    float last_left_bend_ms_ = -1000, last_right_bend_ms_ = -1000;
+#endif
 #else
     Cmd avoidanceSteer(const LineInfo& line, float dt);
 #endif
     Cmd raceRecoverTurn();
     Cmd searchSteer(float dir, float v);
+    Cmd beginLostSearch();
     Cmd searchLostLine(float dir);
 
     State   st_      = ST_ARM;
@@ -79,6 +95,11 @@ private:
     bool search_reversed_ = false;
     float avoid_cd_ms_   = 0.0f;
     float last_pos_      = 0.0f;
+#if LINE_FORWARD
+    bool continuing_corner_ = false;
+    int8_t center_dir_ = 1;
+    float centered_ms_ = 0;
+#endif
     float uncertain_ms_  = 0.0f;
     bool track_limited_ = false;
     float pending_pos_   = 0.0f;

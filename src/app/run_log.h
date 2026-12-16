@@ -133,7 +133,7 @@ public:
                 if (run_.lost_cnt <= CAPACITY) {
                     const float pos = fsm.lastTrackPosition();
                     events_[run_.lost_cnt - 1] = {lost_start_ms_, 0, static_cast<int16_t>(lroundf(pos * 10)),
-                        NO_RECOVERY, pre_l_, pre_r_, static_cast<int8_t>(pos >= 0 ? 1 : -1)};
+                        NO_RECOVERY, pre_l_, pre_r_, fsm.initialSearchDir()};
                 }
             } else if (before == Fsm::ST_LOST) {
                 const uint32_t duration = run_.elapsed_ms - lost_start_ms_;

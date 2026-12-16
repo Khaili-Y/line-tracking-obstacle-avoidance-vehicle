@@ -38,6 +38,8 @@ private:
 #else
     float lutToMm(uint16_t adc) const;
 
+#if IR_KIND == IR_KIND_ANALOG
     float filt_[2] = { -1.0f, -1.0f };   /* 一阶滤波，-1 表示未初始化 */
+#endif
 #endif
 };

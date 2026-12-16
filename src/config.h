@@ -23,9 +23,20 @@
 #ifndef LINE_FOLLOW_ONLY
 #define LINE_FOLLOW_ONLY 0
 #endif
-// 两个环境共用循迹控制和参数。只有测距/绕障看 USE_ULTRASONIC，
+#ifndef LINE_FORWARD
+#define LINE_FORWARD 0
+#endif
+#if LINE_FOLLOW_ONLY && USE_ULTRASONIC
+#error "pure line following and sonar are mutually exclusive"
+#endif
+#if LINE_FORWARD && !(LINE_FOLLOW_ONLY || USE_ULTRASONIC)
+#error "forward search requires a PD line-following profile"
+#endif
+// 各 PD 环境共用循迹控制和参数。只有测距/绕障看 USE_ULTRASONIC，
 // 只有纯循迹专属的日志和屏蔽障碍输入看 LINE_FOLLOW_ONLY。
 #define LINE_FOLLOW_PROFILE (LINE_FOLLOW_ONLY || USE_ULTRASONIC)
+// 仅比赛版上电待机，按 BOOT 后计时发车。
+#define BOOT_RACE_START (LINE_FORWARD && USE_ULTRASONIC)
 #define PIN_US_TRIG_L 32
 #define PIN_US_TRIG_R 5
 #define PIN_IR_L 33
@@ -39,8 +50,9 @@
 #define IR_KIND_DIGITAL 1
 #define IR_KIND IR_KIND_DIGITAL
 #define IR_DIGITAL_ACTIVE_LOW 1
-#define RANGE_TRIGGER_MM (USE_ULTRASONIC ? 300.0f : 260.0f)
-#define RANGE_CLEAR_MM (USE_ULTRASONIC ? 300.0f : 420.0f)
+constexpr uint16_t US_DEFAULT_TRIGGER_MM = LINE_FORWARD ? 150 : 300;
+#define RANGE_TRIGGER_MM (USE_ULTRASONIC ? US_DEFAULT_TRIGGER_MM : 260.0f)
+#define RANGE_CLEAR_MM (USE_ULTRASONIC ? US_DEFAULT_TRIGGER_MM : 420.0f)
 #define RANGE_CONFIRM_CNT (USE_ULTRASONIC ? 1 : IR_CONFIRM_CNT)
 #define IR_NO_TARGET 9999.0f
 // 数字红外的检测状态在遥测中用等效值表示，现场距离由电位器和安装角度决定。
@@ -58,9 +70,9 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #define MOTOR_UART_BAUD 115200
 #define MOTOR_FRAME_MS (LINE_FOLLOW_PROFILE ? 10 : 20)
 
-// A 左前、B 右前、C 左后、D 右后。A/C/D 用负方向补偿；B 的方向待试转确认。
+// A 左前、B 右前、C 左后、D 右后。更换右前电机后，实测四路均为负值前进。
 #define MOTOR_DIR_A -1
-#define MOTOR_DIR_B 1
+#define MOTOR_DIR_B -1
 #define MOTOR_DIR_C -1
 #define MOTOR_DIR_D -1
 
@@ -78,6 +90,10 @@ static const uint16_t IR_LUT_MM[IR_LUT_SIZE] = {800, 600, 400, 300, 200, 150, 10
 #define LINE_FOLLOW_MOTOR_MAP_END_PWM 295 // ≥ 此值保持原目标 PWM
 #define MOTOR_SLEW 6
 #define LINE_FOLLOW_TURN_SLEW 24       // 循迹每 5 ms 的逻辑 PWM 步进
+#define LINE_FORWARD_TURN_SLEW 40      // 大差速入弯，保留换向过零
+constexpr int LINE_FORWARD_REVERSE_SLEW = 90;  // 只在循线内轮需反转时加快收轮
+constexpr int LINE_FORWARD_OUTER_PWM = 560;
+constexpr int LINE_FORWARD_INNER_PWM = -520;
 #define LINE_FOLLOW_RETURN_SLEW 60     // 两侧目标均非负且正在卸掉原差速
 #define LINE_FOLLOW_CRUISE_PWM 280    // 一侧已达到巡航速度时，正转指令直接透传
 #define RACE_DECEL_STEP 32  // 每 5 ms 最多收回 3.2 个百分点。
@@ -140,13 +156,14 @@ constexpr float ESTIMATED_MAX_MMPS =
 #define AVOID_COOLDOWN_MS (USE_ULTRASONIC ? 500 : 450)
 #if USE_ULTRASONIC
 // 双超声试车初值，时间单位 ms，差速为单侧 PWM 千分比。尚待地面标定。
+constexpr uint16_t US_FORWARD_PASS_MS = 1500; // 比赛版普通绕障回正后的直行时间
 struct AvoidParams {
-    uint16_t dist = 300;
+    uint16_t dist = US_DEFAULT_TRIGGER_MM;
     uint16_t t1 = 600;
     uint16_t t2 = 600;
-    uint16_t t3 = 2200;
+    uint16_t t3 = LINE_FORWARD ? US_FORWARD_PASS_MS : 2200;
     uint16_t search = 35;
-    uint16_t gap = 140;  // 转出后斜向前行的时间上限，ms
+    uint16_t gap = LINE_FORWARD ? 280 : 140;  // 比赛版按固定时间斜行，不随转出比例缩短
 
     bool valid() const {
         return dist >= 150 && dist <= 350 && t1 >= 100 && t1 <= 900 &&
@@ -158,7 +175,10 @@ struct AvoidParams {
 constexpr float US_STOP_MM = 80.0f;
 constexpr float US_MANEUVER_SPEED = 0.28f; // 扫线基准，不限制正常循迹速度
 constexpr float US_PASS_SPEED = 0.33f;
-constexpr int US_OUTER_PWM = 380; // 转出和回正时内轮目标为零，降低向前顶的速度。
+// 15 cm 档只在转出与回正时加强差速，给两次超声采样之间走过的距离留余量。
+constexpr int US_OUTER_PWM = LINE_FORWARD ? 410 : 380;
+constexpr int US_INNER_PWM = LINE_FORWARD ? -200 : 0;
+constexpr int US_TURN_DIFF = (US_OUTER_PWM - US_INNER_PWM) / 2;
 constexpr float US_EDGE_MM = 2.0f * GRAY_PITCH_MM;
 constexpr float US_DEPART_MS = 20.0f;
 constexpr float US_SEEK_MS = 1100.0f;

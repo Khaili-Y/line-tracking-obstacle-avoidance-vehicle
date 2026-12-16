@@ -24,6 +24,9 @@ int main() {
     feed(0x18, 80);  // allow both sonar channels to complete an empty measurement
     feed(0x0f, 410);
     assert(g_fsm.state() == Fsm::ST_ARM && !Serial2.moving);
+#if BOOT_RACE_START
+    execCmd("start"); // align the two start conditions before comparing motion
+#endif
     feed(0x1f, 405);
     assert(g_fsm.state() == Fsm::ST_START_CLEAR && Serial2.moving);
     feed(0x18, 12);

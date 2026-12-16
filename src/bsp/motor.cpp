@@ -98,7 +98,11 @@ void Motor::set(int16_t left, int16_t right, bool compensate_deadzone, bool time
         const int target_diff = left - right;
         const bool releasing = left >= 0 && right >= 0 &&
             ((diff > 0 && target_diff < diff) || (diff < 0 && target_diff > diff));
-        const int step = releasing ? LINE_FOLLOW_RETURN_SLEW : LINE_FOLLOW_TURN_SLEW;
+        const int turn_step = LINE_FORWARD && (target_diff >= 120 || target_diff <= -120)
+            ? LINE_FORWARD_TURN_SLEW : LINE_FOLLOW_TURN_SLEW;
+        const bool tight = LINE_FORWARD && left * right < 0;
+        const int step = tight ? LINE_FORWARD_REVERSE_SLEW :
+                         (releasing ? LINE_FOLLOW_RETURN_SLEW : turn_step);
         cur_l_ = slewTrack(cur_l_, left, sent_l_, step);
         cur_r_ = slewTrack(cur_r_, right, sent_r_, step);
         // 用斜率限制后的逻辑值判断是否已起步。反转仍须跨过电机死区。
@@ -107,9 +111,18 @@ void Motor::set(int16_t left, int16_t right, bool compensate_deadzone, bool time
         pwm_r_ = cruising && cur_r_ > 0 ? cur_r_ : mapDeadzone(cur_r_);
         applySumLimit(pwm_l_, pwm_r_);
     } else if (timed_turn) {
+#if LINE_FORWARD && USE_ULTRASONIC
+        // 绕障与当前转弯反向时立即撤掉旧差速，不再缓慢地朝障碍物转。
+        // 反转仍经 slewTrack 等到串口实际发出过零帧。
+        if (left * right < 0 && (cur_l_ - cur_r_) * (left - right) < 0) {
+            const int16_t slower = cur_l_ < cur_r_ ? cur_l_ : cur_r_;
+            cur_l_ = cur_r_ = slower > 0 ? slower : 0;
+        }
+#endif
         // 定时绕障的两侧用同一斜率，避免内轮升速比外轮降速慢，吃掉回正时间。
-        pwm_l_ = cur_l_ = slewTrack(cur_l_, left, sent_l_, LINE_FOLLOW_TURN_SLEW);
-        pwm_r_ = cur_r_ = slewTrack(cur_r_, right, sent_r_, LINE_FOLLOW_TURN_SLEW);
+        const int step = LINE_FORWARD ? LINE_FORWARD_TURN_SLEW : LINE_FOLLOW_TURN_SLEW;
+        pwm_l_ = cur_l_ = slewTrack(cur_l_, left, sent_l_, step);
+        pwm_r_ = cur_r_ = slewTrack(cur_r_, right, sent_r_, step);
     } else {
         pwm_l_ = cur_l_ = slew(cur_l_, left);
         pwm_r_ = cur_r_ = slew(cur_r_, right);
